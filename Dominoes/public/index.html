@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <title>CutThroat Dominoes</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <a href="/" class="brand" data-nav>◧ CutThroat<span>.dom</span></a>
+    <nav class="mainnav">
+      <a href="/" data-nav>Play</a>
+      <a href="/tournaments" data-nav>Tournaments</a>
+      <a href="/leaderboard" data-nav>Leaderboard</a>
+      <a href="/admin" data-nav id="navAdmin" class="hidden">Admin</a>
+    </nav>
+    <div class="right">
+      <span id="status" class="muted small"></span>
+      <span id="userBox"></span>
+    </div>
+  </header>
+
+  <!-- ============ LOBBY ============ -->
+  <main id="lobby" class="view">
+    <section class="panel profile">
+      <h2>You</h2>
+      <div class="me">
+        <div id="myAvatar" class="avatar xl"></div>
+        <div class="me-fields">
+          <div id="accountLine"></div>
+          <label id="guestName">Guest name <input id="name" maxlength="20" placeholder="Enter a name"></label>
+          <div class="row">
+            <label class="btn" for="photo">📷 Use a photo</label>
+            <input id="photo" type="file" accept="image/*" hidden>
+            <button id="clearPhoto" class="ghost hidden">Remove photo</button>
+          </div>
+        </div>
+      </div>
+      <div class="label">Or pick an emoji</div>
+      <div id="emojis" class="emojis"></div>
+      <div class="label">Hand skin tone</div>
+      <div id="skins" class="skins"></div>
+      <div class="label">Table</div>
+      <div id="tables" class="tables"></div>
+    </section>
+
+    <section class="panel play">
+      <h2>Play</h2>
+      <div id="modes" class="modes">
+        <button data-mode="cutthroat">Cut Throat<small>every player for themselves</small></button>
+        <button data-mode="partner">Partners<small>2 v 2 · partner sits across</small></button>
+      </div>
+      <button id="seek" class="primary big">Quick pair</button>
+      <div class="two">
+        <button id="createTable" class="big">Create a table</button>
+        <button id="bots" class="big">Play vs bots</button>
+      </div>
+      <p id="modeBlurb" class="muted small"></p>
+
+      <div id="tourneyBox" class="hidden">
+        <h3 class="mt">Tournaments</h3>
+        <ul id="lobbyTourneys" class="games"></ul>
+      </div>
+      <h3 class="mt">Open tables <span id="tableCount" class="muted"></span></h3>
+      <ul id="openTables" class="games"></ul>
+      <h3 class="mt">Live games <span id="gameCount" class="muted"></span></h3>
+      <ul id="games" class="games"></ul>
+    </section>
+  </main>
+
+  <!-- ============ WAITING ROOM ============ -->
+  <main id="waiting" class="view hidden">
+    <section class="panel waitroom">
+      <h2 id="wTitle">Table</h2>
+      <p id="wOptions" class="muted"></p>
+      <div class="invite">
+        <input id="wLink" readonly>
+        <button id="wCopy">Copy invite link</button>
+      </div>
+      <div id="wSeats" class="wseats"></div>
+      <p id="wNote" class="muted small"></p>
+      <div class="row" id="wHost"></div>
+      <button id="wLeave" class="ghost">Leave table</button>
+    </section>
+  </main>
+
+  <!-- ============ GAME TABLE ============ -->
+  <main id="table" class="view hidden">
+    <div class="felt" id="felt">
+      <div class="seat top" data-pos="top"></div>
+      <div class="seat left" data-pos="left"></div>
+      <div class="seat right" data-pos="right"></div>
+      <div class="board" id="board">
+        <div id="handInfo" class="handInfo"></div>
+        <div id="line" class="line"></div>
+      </div>
+      <div class="seat bottom" data-pos="bottom"></div>
+      <div id="prompt" class="prompt hidden">
+        <button id="pPlay" class="primary">Play</button>
+        <button id="pSlam" class="slam-btn">SLAM 💥</button>
+        <button id="pCancel" class="ghost" title="Cancel (Esc)">✕</button>
+      </div>
+      <div id="overlay" class="overlay hidden"></div>
+    </div>
+    <aside class="panel side">
+      <div id="gameMeta" class="muted small"></div>
+      <table id="scores" class="scores"></table>
+      <div class="tabs"><button data-tab="chat" class="on">Chat</button><button data-tab="moves">Moves</button></div>
+      <div id="chatPane" class="pane">
+        <ol id="chatLog" class="chatlog"></ol>
+        <div id="shouts" class="shouts"></div>
+        <form id="chatForm" class="chatform"><input id="chatInput" maxlength="200" placeholder="Say something nice…" autocomplete="off"><button>Send</button></form>
+      </div>
+      <div id="movesPane" class="pane hidden"><ol id="log" class="log"></ol></div>
+      <div class="row">
+        <button id="leave">← Lobby</button>
+        <button id="resign" class="ghost danger">Leave game</button>
+      </div>
+    </aside>
+  </main>
+
+  <!-- ============ OTHER PAGES (profile, leaderboard, replay, tournaments, admin) ============ -->
+  <main id="page" class="view hidden"></main>
+
+  <!-- ============ DIALOGS ============ -->
+  <dialog id="authDialog">
+    <form id="authForm" method="dialog">
+      <h2 id="authTitle">Log in</h2>
+      <label>Username <input name="username" autocomplete="username" required minlength="3" maxlength="20" pattern="[A-Za-z0-9_\-]+"></label>
+      <label>Password <input name="password" type="password" autocomplete="current-password" required minlength="6"></label>
+      <label id="codeField" class="hidden">Community code <input name="code" autocomplete="off"></label>
+      <p id="authError" class="error"></p>
+      <div class="row">
+        <button class="primary" id="authSubmit" value="go">Log in</button>
+        <button type="button" class="ghost" id="authSwitch">Need an account? Sign up</button>
+        <button type="button" class="ghost" id="authCancel">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="tableDialog">
+    <form id="tableForm" method="dialog">
+      <h2>Create a table</h2>
+      <label>Game <select name="mode"><option value="cutthroat">Cut Throat</option><option value="partner">Partners</option></select></label>
+      <label>Time per move <select name="turnSeconds"><option value="10">10 seconds</option><option value="20">20 seconds</option><option value="30" selected>30 seconds</option><option value="60">60 seconds</option><option value="0">No clock</option></select></label>
+      <label>Play to <select name="target"><option value="6" selected>6 points (full game)</option><option value="3">3 points (quick game)</option></select></label>
+      <label class="check"><input type="checkbox" name="rated"> Rated (only if all 4 players have accounts)</label>
+      <label>Who can join <select name="visibility"><option value="private">Only people with the link</option><option value="open">Anyone (listed in the lobby)</option></select></label>
+      <div class="row">
+        <button class="primary" value="go">Create</button>
+        <button type="button" class="ghost" onclick="this.closest('dialog').close()">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

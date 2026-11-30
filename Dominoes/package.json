@@ -1,0 +1,18 @@
+{
+  "name": "cutthroat-dominoes",
+  "version": "0.1.0",
+  "description": "Lichess-style real-time Jamaican Cut Throat dominoes",
+  "type": "module",
+  "scripts": {
+    "start": "node server/server.js",
+    "dev": "node --watch server/server.js",
+    "test": "node --test",
+    "test:e2e": "node e2e/run.mjs"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
