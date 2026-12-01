@@ -216,6 +216,32 @@ assert.deepEqual(pts.slice(0, 2), [2, 0], `points ${pts}`);
 assert.ok(r.data.standings.every((s) => s.games >= 1));
 step(`arena: admin-only creation, auto-pairing of joined players, winner got 2 points (standings ${JSON.stringify(r.data.standings.map((s) => [s.username, s.points]))})`);
 
+// ---------- supporters & sponsors ----------
+r = await http('/api/tournaments', { name: 'Supporters Cup', mode: 'cutthroat', startsInMinutes: 60, minutes: 30, turnSeconds: 20, supportersOnly: true, prize: '$500 cash', sponsor: 'Marva Cookshop' }, cookies.teacher);
+const sup = r.data.id;
+r = await http(`/api/tournaments/${sup}`);
+assert.equal(r.data.supporters_only, 1); assert.equal(r.data.prize, null, 'no prize allowed on supporter-only'); assert.equal(r.data.sponsor, 'Marva Cookshop');
+r = await http(`/api/tournaments/${sup}/join`, {}, cookies.bob);
+assert.equal(r.status, 403);
+const bobId = (await http('/api/admin/users?q=bob', null, cookies.teacher)).data[0].id;
+r = await http(`/api/admin/users/${bobId}`, { action: 'supporter', days: 31 }, cookies.bob);
+assert.equal(r.status, 403, 'only admins grant supporter');
+r = await http(`/api/admin/users/${bobId}`, { action: 'supporter', days: 31 }, cookies.teacher);
+assert.ok(r.data.until > Date.now() + 30 * 864e5);
+r = await http(`/api/tournaments/${sup}/join`, {}, cookies.bob);
+assert.equal(r.status, 200);
+r = await http('/api/tournaments', { name: 'Open Cup', mode: 'partner', startsInMinutes: 60, minutes: 30, turnSeconds: 20, prize: 'Trophy', sponsor: 'TKC' }, cookies.teacher);
+assert.equal((await http(`/api/tournaments/${r.data.id}`)).data.prize, 'Trophy');
+await http('/api/admin/sponsors', { name: 'Marva Cookshop', url: 'marva.example', note: 'Prize sponsor' }, cookies.teacher);
+r = await http('/api/support');
+assert.equal(r.data.sponsors[0].url, 'https://marva.example');
+assert.deepEqual(r.data.supporters.map((x) => x.username), ['bob']);
+assert.equal((await http('/api/users/bob')).data.supporter, true);
+assert.equal((await http('/api/me', null, cookies.bob)).data.user.supporter, true);
+await http(`/api/admin/users/${bobId}`, { action: 'supporter', days: 0 }, cookies.teacher);
+assert.equal((await http('/api/users/bob')).data.supporter, false);
+step('supporters: admin-granted ⭐ with expiry, supporter-only tournaments gated (and prize-free), sponsors listed');
+
 // ---------- ban ----------
 const carolId = (await http('/api/admin/users?q=carol', null, cookies.teacher)).data[0].id;
 await http(`/api/admin/users/${carolId}`, { action: 'ban' }, cookies.teacher);

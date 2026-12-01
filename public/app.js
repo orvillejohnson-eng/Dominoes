@@ -110,13 +110,15 @@ function route() {
   if (p === '/' || p === '') { show('lobby'); if (lastLobby) renderLobby(lastLobby); return; }
   if ((m = p.match(/^\/g\/([\w-]+)/))) { send({ type: 'watch', gameId: m[1] }); return; }
   // old-style links: /<gameId>
-  if ((m = p.match(/^\/([\w]{6,10})$/)) && !['/admin'].includes(p)) { history.replaceState(null, '', `/g/${m[1]}`); send({ type: 'watch', gameId: m[1] }); return; }
+  const PAGES = ['/admin', '/support', '/leaderboard', '/tournaments'];
+  if ((m = p.match(/^\/([\w]{6,10})$/)) && !PAGES.includes(p)) { history.replaceState(null, '', `/g/${m[1]}`); send({ type: 'watch', gameId: m[1] }); return; }
   show('page');
   if ((m = p.match(/^\/@\/([\w-]+)/))) return pages.profile(m[1]);
   if (p === '/leaderboard') return pages.leaderboard();
   if (p === '/tournaments') return pages.tournaments();
   if ((m = p.match(/^\/tournament\/([\w-]+)/))) return pages.tournament(m[1]);
   if (p === '/admin') return pages.admin();
+  if (p === '/support') return pages.support();
   pages.notFound();
 }
 window.addEventListener('popstate', route);
@@ -415,6 +417,7 @@ function plateEl(p, seat, turnSeat) {
   plate.dataset.seat = seat;
   const who = el('div', 'who');
   const nm = el('span', 'nm');
+  if (p.supporter) nm.append(el('span', 'star', '⭐'));
   if (!p.bot && !p.guest) nm.append(userLink(p.name)); else nm.append(p.name);
   if (seat === you) nm.append(' (you)');
   if (p.rating) nm.append(el('span', 'rt', ` ${p.rating}`));

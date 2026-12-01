@@ -34,6 +34,7 @@ export async function profile(name) {
     const info = el('div');
     const h = el('h2', '', u.username);
     if (u.online) h.append(el('span', 'online-dot', ' ● online'));
+    if (u.supporter) h.append(el('span', 'tag supporter', '⭐ Supporter'));
     if (u.role === 'admin') h.append(el('span', 'tag', 'ADMIN'));
     if (u.banned) h.append(el('span', 'tag danger', 'BANNED'));
     info.append(h, el('div', 'muted', `Member since ${new Date(u.created).toLocaleDateString()} · ${u.totals.games} game${u.totals.games === 1 ? '' : 's'} · ${u.totals.wins} win${u.totals.wins === 1 ? '' : 's'} (${pct(u.totals.wins, u.totals.games)})`));
@@ -87,6 +88,7 @@ export async function leaderboard(mode = 'cutthroat') {
     rows.forEach((r, i) => {
       const tr = el('tr');
       const who = el('td', 'who'); who.append(avatarEl(r.avatar, 'sm'), userLink(r.username));
+      if (r.supporter) who.append(el('span', 'star', '⭐'));
       tr.append(el('td', 'rank', i < 3 ? ['🥇', '🥈', '🥉'][i] : String(i + 1)), who, el('td', 'strong', String(r.rating)), el('td', '', String(r.games)), el('td', '', pct(r.wins, r.games)));
       t.append(tr);
     });
@@ -231,6 +233,8 @@ export async function tournaments() {
     for (const x of list) {
       const tr = el('tr', 'click');
       const nm = el('td'); nm.append(link(`/tournament/${x.id}`, `🏆 ${x.name}`));
+      if (x.supporters_only) nm.append(el('span', 'tag supporter', '⭐ supporters'));
+      if (x.prize) nm.append(el('span', 'tag prize', `🎁 ${x.prize}`));
       const when = el('td'); when.append(tStatus(x));
       tr.append(nm, el('td', '', MODE_INFO[x.mode].name), el('td', '', `${x.minutes} min · ${x.turn_seconds}s/move`), el('td', '', String(x.players)), when);
       tr.onclick = (e) => { if (!e.target.closest('a')) ctx.navigate(`/tournament/${x.id}`); };
@@ -249,10 +253,16 @@ function createForm() {
     <label>Starts in <select name="startsInMinutes"><option value="0">right now</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option><option value="1440">tomorrow (24 h)</option></select></label>
     <label>Length <select name="minutes"><option value="30">30 minutes</option><option value="45">45 minutes</option><option value="60" selected>60 minutes</option><option value="90">90 minutes</option><option value="120">2 hours</option></select></label>
     <label>Time per move <select name="turnSeconds"><option value="10">10 s</option><option value="20" selected>20 s</option><option value="30">30 s</option></select></label>
+    <label>Sponsored by (optional) <input name="sponsor" maxlength="80" placeholder="e.g. Marva's Cookshop"></label>
+    <label>Prize (optional, free tournaments only) <input name="prize" maxlength="120" placeholder="e.g. Trophy + lunch voucher"></label>
+    <label class="check"><input type="checkbox" name="supportersOnly"> ⭐ Supporters only (no prize)</label>
     <button class="primary">Create</button>`;
+  const so = f.querySelector('[name=supportersOnly]'); const pz = f.querySelector('[name=prize]');
+  so.onchange = () => { pz.disabled = so.checked; if (so.checked) pz.value = ''; };
   f.onsubmit = async (e) => {
     e.preventDefault();
     const body = Object.fromEntries(new FormData(f));
+    body.supportersOnly = f.querySelector('[name=supportersOnly]').checked;
     try { const r = await api('/api/tournaments', body); ctx.navigate(`/tournament/${r.id}`); } catch (err) { toast(err.message); }
   };
   d.append(f);
@@ -272,6 +282,11 @@ export async function tournament(id) {
     const left = t.status === 'running' ? Math.max(0, t.starts + t.minutes * 60_000 - t.now) : t.status === 'scheduled' ? Math.max(0, t.starts - t.now) : 0;
     const mm = Math.floor(left / 60_000); const ss = Math.floor((left % 60_000) / 1000);
     body.append(el('p', 'muted', `${MODE_INFO[t.mode].name} · ${t.minutes} minutes · ${t.turn_seconds}s per move${t.status !== 'finished' ? ` · ${t.status === 'running' ? 'ends' : 'starts'} in ${mm}:${String(ss).padStart(2, '0')}` : ''}`));
+    const badges = el('div', 'tbadges');
+    if (t.supporters_only) badges.append(el('span', 'tag supporter big', '⭐ Supporters-only tournament'));
+    if (t.sponsor) badges.append(el('span', 'tag sponsor big', `🤝 Sponsored by ${t.sponsor}`));
+    if (t.prize) badges.append(el('span', 'tag prize big', `🎁 Prize: ${t.prize}`));
+    if (badges.children.length) body.append(badges);
 
     const actions = el('div', 'row');
     if (t.status !== 'finished') {
@@ -279,6 +294,9 @@ export async function tournament(id) {
       else if (t.joined) {
         const b = el('button', 'ghost', 'Withdraw / pause'); b.onclick = async () => { await api(`/api/tournaments/${id}/withdraw`, {}); refresh(); };
         actions.append(el('span', 'ok-tag', t.status === 'running' ? '✓ You are in — stay on this page to be paired' : '✓ You are registered'), b);
+      } else if (!t.canJoin) {
+        const b = el('button', 'primary', '⭐ Become a supporter to join'); b.onclick = () => ctx.navigate('/support');
+        actions.append(b);
       } else {
         const b = el('button', 'primary', t.status === 'running' ? 'Join now' : 'Join'); b.onclick = async () => { try { await api(`/api/tournaments/${id}/join`, {}); ctx.unlock?.(); refresh(); } catch (e) { toast(e.message); } };
         actions.append(b);
@@ -367,12 +385,16 @@ export async function admin() {
     for (const u of users) {
       const tr = el('tr');
       const who = el('td'); who.append(userLink(u.username)); if (u.role === 'admin') who.append(el('span', 'tag', 'ADMIN'));
-      const status = [u.banned ? 'banned' : '', u.muted ? 'muted' : ''].filter(Boolean).join(', ') || 'ok';
+      const sup = u.supporter_until > Date.now();
+      const status = [sup ? `⭐ supporter until ${new Date(u.supporter_until).toLocaleDateString()}` : '', u.banned ? 'banned' : '', u.muted ? 'muted' : ''].filter(Boolean).join(', ') || 'ok';
       const btns = el('td', 'btns');
       const mk = (label, action, cls = 'ghost small') => { const b = el('button', cls, label); b.onclick = () => act(u.id, action); btns.append(b); };
       mk(u.muted ? 'Unmute' : 'Mute', u.muted ? 'unmute' : 'mute');
       mk(u.banned ? 'Unban' : 'Ban', u.banned ? 'unban' : 'ban', 'ghost small danger');
       mk(u.role === 'admin' ? 'Remove admin' : 'Make admin', u.role === 'admin' ? 'unadmin' : 'admin');
+      const supBtn = (label, days, cls = 'ghost small') => { const b = el('button', cls, label); b.onclick = async () => { try { await api(`/api/admin/users/${u.id}`, { action: 'supporter', days }); toast(days ? `⭐ ${u.username}: +${days} days` : `${u.username} is no longer a supporter`, 'ok'); find(); } catch (e) { toast(e.message); } }; btns.append(b); };
+      supBtn('⭐ +1 month', 31, 'small supbtn'); supBtn('⭐ +1 year', 365, 'small supbtn');
+      if (sup) supBtn('Remove ⭐', 0);
       tr.append(who, el('td', 'muted', new Date(u.created).toLocaleDateString()), el('td', '', status), btns);
       t.append(tr);
     }
@@ -380,4 +402,91 @@ export async function admin() {
   }
   let deb; search.oninput = () => { clearTimeout(deb); deb = setTimeout(find, 250); };
   find();
+
+  // sponsors
+  wrap.append(el('h3', 'mt', 'Sponsors'));
+  wrap.append(el('p', 'muted small', 'Shown on the Support page. Add the people or businesses who sponsor prizes or the site.'));
+  const sf = el('form', 'grid-form');
+  sf.innerHTML = `<label>Name <input name="name" maxlength="80" required></label>
+    <label>Website (optional) <input name="url" maxlength="200" placeholder="example.com"></label>
+    <label>Note (optional) <input name="note" maxlength="200" placeholder="e.g. Prize sponsor, Friday Arena"></label>
+    <button class="primary">Add sponsor</button>`;
+  const slist = el('div');
+  sf.onsubmit = async (e) => { e.preventDefault(); try { await api('/api/admin/sponsors', Object.fromEntries(new FormData(sf))); sf.reset(); loadSponsors(); } catch (err) { toast(err.message); } };
+  wrap.append(sf, slist);
+  async function loadSponsors() {
+    const { sponsors } = await api('/api/support');
+    const t = el('table', 'list');
+    if (!sponsors.length) { slist.replaceChildren(el('p', 'muted', 'No sponsors yet.')); return; }
+    for (const sp of sponsors) {
+      const tr = el('tr');
+      const del = el('button', 'ghost small danger', 'Remove');
+      del.onclick = async () => { await api(`/api/admin/sponsors/${sp.id}/delete`, {}); loadSponsors(); };
+      const td = el('td'); td.append(del);
+      tr.append(el('td', 'strong', sp.name), el('td', 'muted', sp.url || ''), el('td', 'muted', sp.note || ''), td);
+      t.append(tr);
+    }
+    slist.replaceChildren(t);
+  }
+  loadSponsors();
+}
+
+// ---------------- support ----------------
+export async function support() {
+  const wrap = frame();
+  let d;
+  try { d = await api('/api/support'); } catch (e) { errorBox(wrap, e); return; }
+  const me = ctx.getMe();
+  const hero = el('div', 'supporthero');
+  hero.append(el('h2', '', '⭐ Keep the tables slamming'),
+    el('p', '', 'This site is run for our community. Supporters and sponsors pay for the server and the prizes — and supporters get perks.'));
+  if (me?.supporter) hero.append(el('p', 'ok-tag', `Thank you! You are a supporter until ${new Date(me.supporterUntil).toLocaleDateString()}.`));
+  wrap.append(hero);
+
+  const perks = el('ul', 'perks');
+  ['⭐ Supporter badge next to your name at every table', '🏆 Entry to supporter-only tournaments while your support lasts', '💬 Our thanks on the supporters wall below'].forEach((t) => perks.append(el('li', '', t)));
+  wrap.append(el('h3', '', 'Supporter perks'), perks);
+
+  const cards = el('div', 'paycards');
+  const card = (title, text, href, label, cls) => {
+    const c = el('div', `paycard ${cls}`);
+    c.append(el('h3', '', title), el('p', 'muted', text));
+    if (href) { const a = el('a', 'btn primary big', label); a.href = href; a.target = '_blank'; a.rel = 'noopener'; c.append(a); }
+    else c.append(el('p', 'muted small', 'Coming soon.'));
+    return c;
+  };
+  cards.append(
+    card('Patreon — monthly', 'Become a monthly supporter. Your ⭐ stays on as long as your membership is active.', d.patreon, 'Join on Patreon', 'patreon'),
+    card('PayPal — one-off', 'Give once — any amount. Use it for a month of supporter perks, or simply to help with costs.', d.paypal, 'Give with PayPal', 'paypal'),
+  );
+  wrap.append(cards);
+  const how = el('div', 'howto');
+  how.append(el('h3', '', 'How your ⭐ gets switched on'));
+  const ol = el('ol');
+  [me ? `Include your username “${me.username}” in the Patreon or PayPal note.` : 'Create an account here first, then include your username in the Patreon or PayPal note.',
+    'An admin switches on your supporter perks, usually within a day.',
+    'Sponsoring a tournament prize or the site as a business? Mention it in the note and you will be listed below.'].forEach((t) => ol.append(el('li', '', t)));
+  how.append(ol);
+  wrap.append(how);
+
+  wrap.append(el('h3', 'mt', '🤝 Our sponsors'));
+  if (!d.sponsors.length) wrap.append(el('p', 'muted', 'Be our first sponsor!'));
+  else {
+    const g = el('div', 'sponsors');
+    for (const sp of d.sponsors) {
+      const c = el('div', 'sponsor');
+      const nm = sp.url ? Object.assign(el('a', 'strong', sp.name), { href: sp.url, target: '_blank', rel: 'noopener' }) : el('span', 'strong', sp.name);
+      c.append(nm); if (sp.note) c.append(el('div', 'muted small', sp.note));
+      g.append(c);
+    }
+    wrap.append(g);
+  }
+  wrap.append(el('h3', 'mt', '⭐ Supporters wall'));
+  if (!d.supporters.length) wrap.append(el('p', 'muted', 'No supporters yet — you could be the first.'));
+  else {
+    const g = el('div', 'wall');
+    for (const s of d.supporters) { const c = el('span', 'wallchip'); c.append(avatarEl(s.avatar, 'sm'), userLink(s.username)); g.append(c); }
+    wrap.append(g);
+  }
+  wrap.append(el('p', 'muted small mt', 'Supporter-only tournaments are played for trophies and bragging rights, not money. Prizes are only offered in free tournaments, paid for by sponsors.'));
 }

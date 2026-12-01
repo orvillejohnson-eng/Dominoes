@@ -377,3 +377,26 @@ table.list .btns { display: flex; gap: 4px; flex-wrap: wrap; }
 
 .handInfo { position: relative; z-index: 7; }
 .board.scattered { overflow: visible; z-index: 8; }
+
+/* ---------- support & sponsors ---------- */
+.mainnav a.supportlink { color: #f0c040; }
+.star { margin-right: 3px; }
+.tag.supporter { background: #8a6d00; color: #fff6d0; } .tag.prize { background: #1b5e20; } .tag.sponsor { background: #283593; }
+.tag.big { font-size: 13px; padding: 3px 8px; }
+.tbadges { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0 12px; }
+.supporthero { background: linear-gradient(135deg, #3a2d05, #262421); border-radius: 10px; padding: 18px; margin-bottom: 16px; }
+.supporthero h2 { margin-bottom: 6px; }
+.perks { line-height: 1.9; }
+.paycards { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 14px 0; }
+.paycard { background: #1f1d1a; border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 8px; }
+.paycard.patreon { box-shadow: inset 0 3px 0 #ff424d; } .paycard.paypal { box-shadow: inset 0 3px 0 #009cde; }
+a.btn.big { text-align: center; text-decoration: none; padding: 12px; }
+.howto ol { line-height: 1.8; }
+.sponsors { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
+.sponsor { background: #1f1d1a; border-radius: 8px; padding: 12px; }
+.wall { display: flex; flex-wrap: wrap; gap: 8px; }
+.wallchip { display: flex; align-items: center; gap: 6px; background: #1f1d1a; padding: 4px 10px 4px 4px; border-radius: 16px; }
+button.supbtn { background: #8a6d00; }
+@media (max-width: 900px) { .paycards { grid-template-columns: 1fr; } }
+a.btn.primary { color: #fff; }
+.paycard.patreon a.btn { background: #ff424d; } .paycard.paypal a.btn { background: #0070ba; }

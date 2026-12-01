@@ -95,6 +95,21 @@ db.exec(`
   );
 `);
 
+// Additive migrations for databases created by earlier versions.
+const hasCol = (table, col) => db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col);
+const addCol = (table, col, def) => { if (!hasCol(table, col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`); };
+addCol('users', 'supporter_until', 'INTEGER NOT NULL DEFAULT 0');   // ms timestamp; supporter while > now
+addCol('tournaments', 'supporters_only', 'INTEGER NOT NULL DEFAULT 0');
+addCol('tournaments', 'prize', 'TEXT');
+addCol('tournaments', 'sponsor', 'TEXT');
+db.exec(`CREATE TABLE IF NOT EXISTS sponsors (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  url TEXT,
+  note TEXT,
+  created INTEGER NOT NULL
+)`);
+
 // Tiny helper so call sites read like: q.get('SELECT ...', a, b)
 const cache = new Map();
 const prep = (sql) => { let s = cache.get(sql); if (!s) { s = db.prepare(sql); cache.set(sql, s); } return s; };

@@ -78,6 +78,13 @@ Everyone starts at **1500**, with a separate rating for each mode. A game is **r
 - **Reveal:** your 7 tiles flip into your hand and play begins.
 - **Slams:** any tile can be played normally or slammed. On your **winning (last) tile** you can also do a **Double** or **Triple** slam, which knocks the line out of shape. A **Quadruple** slam is unlocked only when the three other players all passed in a row right before your winning tile; it scatters the whole board. The server checks these rules, and slams show as 💥 in the move list and replays.
 
+## Supporters & sponsors (Patreon / PayPal)
+
+- Put your links in `.env` as `PATREON_URL=` and `PAYPAL_URL=`, then restart. The **⭐ Support** page shows them, plus supporter perks, sponsors and a supporters wall.
+- When someone pays (with their username in the note), go to **Admin → Players** and click **⭐ +1 month** or **⭐ +1 year**. That adds to any time they already have. **Remove ⭐** ends it. Supporters get a ⭐ next to their name everywhere, and can join **supporter-only tournaments**.
+- Add sponsors under **Admin → Sponsors**. When creating a tournament you can name a sponsor and a prize.
+- **Prizes are allowed only on free tournaments.** Supporter-only tournaments can't carry a prize, because paid entry plus a prize is what PayPal and many laws treat as gambling. This isn't legal advice; check local rules before offering valuable prizes.
+
 ## Rules as implemented
 
 ### Both modes

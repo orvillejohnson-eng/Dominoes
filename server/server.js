@@ -41,6 +41,9 @@ const SHOUTS = { bam: 'BAM! 💥', tek: 'Tek dat!', pass: 'Knock knock ✊', six
 const BAD_WORDS = ['fuck', 'shit', 'bitch', 'cunt', 'nigger', 'faggot', 'bombo', 'bumbo', 'rassclaat', 'rasshole', 'pussy', 'dick']; // extend as needed
 
 const secureRandom = () => crypto.randomInt(0, 2 ** 32) / 2 ** 32;
+const PATREON_URL = process.env.PATREON_URL || '';
+const PAYPAL_URL = process.env.PAYPAL_URL || '';
+const isSupporter = (row) => !!row && Number(row.supporter_until || 0) > Date.now();
 const shortId = (n = 6) => crypto.randomBytes(n).toString('base64url').replace(/[-_]/g, 'x').slice(0, n + 2);
 const modeOf = (m) => (MODES.includes(m) ? m : 'cutthroat');
 
@@ -94,7 +97,7 @@ function botSeat(taken = []) {
   return { key: `bot:${shortId()}`, name, emoji, bot: true };
 }
 function seatFor(u, mode) {
-  const s = { key: u.key, accountId: u.accountId, name: u.name, guest: !u.accountId, bot: false };
+  const s = { key: u.key, accountId: u.accountId, name: u.name, guest: !u.accountId, bot: false, supporter: !!u.supporter };
   if (u.accountId) s.rating = Math.round(getRating(u.accountId, mode).rating);
   return s;
 }
@@ -169,7 +172,7 @@ class Game {
     if (!s) return null;
     const u = users.get(s.key);
     return {
-      name: s.name, bot: !!s.bot, guest: !!s.guest, takenOver: !!s.takenOver, rating: s.rating ?? null,
+      name: s.name, bot: !!s.bot, guest: !!s.guest, takenOver: !!s.takenOver, rating: s.rating ?? null, supporter: !!s.supporter,
       avatar: s.bot ? { emoji: s.emoji } : publicAvatar(u) || { emoji: '🙂' },
       away: !s.bot && !online(s.key),
     };
@@ -502,7 +505,7 @@ function attachUser(ws, req, msg) {
   if (account) {
     const key = `a:${account.id}`;
     u = users.get(key) || { key, sockets: new Set(), gameId: null };
-    Object.assign(u, { accountId: account.id, name: account.username, role: account.role, muted: !!account.muted, avatar: accountAvatar(account) });
+    Object.assign(u, { accountId: account.id, name: account.username, role: account.role, muted: !!account.muted, avatar: accountAvatar(account), supporter: isSupporter(account) });
   } else {
     const key = typeof msg.token === 'string' && msg.token.length >= 8 ? `g:${msg.token.slice(0, 64)}` : `g:${crypto.randomUUID()}`;
     u = users.get(key) || { key, sockets: new Set(), gameId: null, pid: shortId(), avatar: null };
@@ -760,7 +763,18 @@ async function api(req, res, urlPath, url) {
   let m;
 
   if (urlPath === '/api/me') {
-    return json(res, 200, { user: me && { id: me.id, username: me.username, role: me.role, avatar: accountAvatar(me) }, signupCode: !!auth.SIGNUP_CODE });
+    return json(res, 200, {
+      user: me && { id: me.id, username: me.username, role: me.role, avatar: accountAvatar(me), supporter: isSupporter(me), supporterUntil: me.supporter_until || 0 },
+      signupCode: !!auth.SIGNUP_CODE, support: { patreon: PATREON_URL, paypal: PAYPAL_URL },
+    });
+  }
+  if (urlPath === '/api/support') {
+    return json(res, 200, {
+      patreon: PATREON_URL, paypal: PAYPAL_URL,
+      sponsors: q.all('SELECT id, name, url, note FROM sponsors ORDER BY created DESC'),
+      supporters: q.all('SELECT username, avatar_emoji, avatar_ver, id FROM users WHERE supporter_until > ? AND banned = 0 ORDER BY username', Date.now())
+        .map((r) => ({ username: r.username, avatar: accountAvatar(r) })),
+    });
   }
   if (urlPath === '/api/signup' && M === 'POST') {
     const token = auth.signup(await readBody(req));
@@ -784,9 +798,9 @@ async function api(req, res, urlPath, url) {
   }
   if (urlPath === '/api/leaderboard') {
     const mode = modeOf(url.searchParams.get('mode'));
-    const rows = q.all(`SELECT u.username, u.id, r.rating, r.games, r.wins, u.avatar_emoji, u.avatar_ver FROM ratings r JOIN users u ON u.id = r.user_id
+    const rows = q.all(`SELECT u.username, u.id, r.rating, r.games, r.wins, u.avatar_emoji, u.avatar_ver, u.supporter_until FROM ratings r JOIN users u ON u.id = r.user_id
       WHERE r.mode = ? AND r.games > 0 AND u.banned = 0 ORDER BY r.rating DESC LIMIT 50`, mode);
-    return json(res, 200, rows.map((r) => ({ username: r.username, rating: Math.round(r.rating), games: r.games, wins: r.wins, avatar: accountAvatar(r) })));
+    return json(res, 200, rows.map((r) => ({ username: r.username, rating: Math.round(r.rating), games: r.games, wins: r.wins, avatar: accountAvatar(r), supporter: isSupporter(r) })));
   }
   if ((m = urlPath.match(/^\/api\/users\/([\w-]+)$/))) {
     const u = q.get('SELECT * FROM users WHERE username = ?', m[1]);
@@ -803,7 +817,7 @@ async function api(req, res, urlPath, url) {
         };
       });
     const totals = q.get('SELECT COUNT(*) AS games, COALESCE(SUM(won),0) AS wins FROM game_players WHERE user_id = ?', u.id);
-    return json(res, 200, { username: u.username, created: u.created, role: u.role, banned: !!u.banned, avatar: accountAvatar(u), ratings, recent, totals, online: online(`a:${u.id}`) });
+    return json(res, 200, { username: u.username, created: u.created, role: u.role, banned: !!u.banned, avatar: accountAvatar(u), ratings, recent, totals, online: online(`a:${u.id}`), supporter: isSupporter(u) });
   }
   if ((m = urlPath.match(/^\/api\/games\/([\w-]+)$/))) {
     const g = q.get('SELECT * FROM games WHERE id = ?', m[1]);
@@ -830,9 +844,13 @@ async function api(req, res, urlPath, url) {
     const startsIn = Math.max(0, Math.min(Number(b.startsInMinutes) || 0, 60 * 24 * 30));
     const minutes = Math.max(10, Math.min(Number(b.minutes) || 60, 240));
     const turn = TURN_CHOICES.includes(Number(b.turnSeconds)) && Number(b.turnSeconds) > 0 ? Number(b.turnSeconds) : 20;
+    const supportersOnly = b.supportersOnly === true || b.supportersOnly === 'on' ? 1 : 0;
+    // Prizes are only for free tournaments: pay-to-enter + prize is what payment providers treat as gambling.
+    const prize = supportersOnly ? null : String(b.prize || '').trim().slice(0, 120) || null;
+    const sponsor = String(b.sponsor || '').trim().slice(0, 80) || null;
     const id = shortId();
-    q.run('INSERT INTO tournaments (id, name, mode, starts, minutes, turn_seconds, created_by) VALUES (?,?,?,?,?,?,?)',
-      id, name, modeOf(b.mode), Date.now() + startsIn * 60_000, minutes, turn, me.id);
+    q.run('INSERT INTO tournaments (id, name, mode, starts, minutes, turn_seconds, created_by, supporters_only, prize, sponsor) VALUES (?,?,?,?,?,?,?,?,?,?)',
+      id, name, modeOf(b.mode), Date.now() + startsIn * 60_000, minutes, turn, me.id, supportersOnly, prize, sponsor);
     broadcastLobby();
     return json(res, 200, { id });
   }
@@ -840,12 +858,14 @@ async function api(req, res, urlPath, url) {
     const t = tournamentDetail(m[1]);
     if (!t) return json(res, 404, { error: 'Tournament not found' });
     t.joined = !!(me && t.standings.find((s) => s.userId === me.id && s.active));
+    t.canJoin = !t.supporters_only || isSupporter(me) || isAdmin;
     return json(res, 200, t);
   }
   if ((m = urlPath.match(/^\/api\/tournaments\/([\w-]+)\/(join|withdraw)$/)) && M === 'POST') {
     if (!me) return json(res, 401, { error: 'Sign in to join tournaments' });
     const t = q.get('SELECT * FROM tournaments WHERE id = ?', m[1]);
     if (!t || t.status === 'finished') return json(res, 400, { error: 'This tournament is over' });
+    if (m[2] === 'join' && t.supporters_only && !isSupporter(me) && !isAdmin) return json(res, 403, { error: 'This tournament is for supporters ⭐ — see the Support page to join' });
     if (m[2] === 'join') q.run('INSERT INTO tournament_players (tournament_id, user_id) VALUES (?, ?) ON CONFLICT DO UPDATE SET active = 1', t.id, me.id);
     else q.run('UPDATE tournament_players SET active = 0 WHERE tournament_id = ? AND user_id = ?', t.id, me.id);
     broadcastLobby();
@@ -865,12 +885,21 @@ async function api(req, res, urlPath, url) {
     }
     if (urlPath === '/api/admin/users') {
       const s = `%${url.searchParams.get('q') || ''}%`;
-      return json(res, 200, q.all('SELECT id, username, role, banned, muted, created FROM users WHERE username LIKE ? ORDER BY created DESC LIMIT 100', s));
+      return json(res, 200, q.all('SELECT id, username, role, banned, muted, created, supporter_until FROM users WHERE username LIKE ? ORDER BY created DESC LIMIT 100', s));
     }
     if ((m = urlPath.match(/^\/api\/admin\/users\/(\d+)$/)) && M === 'POST') {
       const id = Number(m[1]);
-      const { action } = await readBody(req);
+      const { action, days } = await readBody(req);
       if (id === me.id && ['ban', 'unadmin'].includes(action)) return json(res, 400, { error: "You can't do that to yourself" });
+      if (action === 'supporter') {
+        // extend from today, or from their current end date if they're already a supporter
+        const row = q.get('SELECT supporter_until FROM users WHERE id = ?', id);
+        const d = Math.max(0, Math.min(Number(days) || 0, 3660));
+        const until = d ? Math.max(Date.now(), row?.supporter_until || 0) + d * 864e5 : 0;
+        q.run('UPDATE users SET supporter_until = ? WHERE id = ?', until, id);
+        const live = users.get(`a:${id}`); if (live) live.supporter = until > Date.now();
+        return json(res, 200, { ok: true, until });
+      }
       const sql = {
         ban: 'UPDATE users SET banned = 1 WHERE id = ?', unban: 'UPDATE users SET banned = 0 WHERE id = ?',
         mute: 'UPDATE users SET muted = 1 WHERE id = ?', unmute: 'UPDATE users SET muted = 0 WHERE id = ?',
@@ -881,6 +910,19 @@ async function api(req, res, urlPath, url) {
       if (action === 'ban') { q.run('DELETE FROM sessions WHERE user_id = ?', id); kickAccount(id); }
       const live = users.get(`a:${id}`);
       if (live && (action === 'mute' || action === 'unmute')) live.muted = action === 'mute';
+      return json(res, 200, { ok: true });
+    }
+    if (urlPath === '/api/admin/sponsors' && M === 'POST') {
+      const b = await readBody(req);
+      const name = String(b.name || '').trim().slice(0, 80);
+      if (!name) return json(res, 400, { error: 'Sponsor needs a name' });
+      let link = String(b.url || '').trim().slice(0, 200);
+      if (link && !/^https?:\/\//i.test(link)) link = `https://${link}`;
+      q.run('INSERT INTO sponsors (name, url, note, created) VALUES (?,?,?,?)', name, link || null, String(b.note || '').trim().slice(0, 200) || null, Date.now());
+      return json(res, 200, { ok: true });
+    }
+    if ((m = urlPath.match(/^\/api\/admin\/sponsors\/(\d+)\/delete$/)) && M === 'POST') {
+      q.run('DELETE FROM sponsors WHERE id = ?', Number(m[1]));
       return json(res, 200, { ok: true });
     }
     if ((m = urlPath.match(/^\/api\/admin\/tournaments\/([\w-]+)\/delete$/)) && M === 'POST') {
