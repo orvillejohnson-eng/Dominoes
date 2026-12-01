@@ -30,6 +30,7 @@
         <div id="myAvatar" class="avatar xl"></div>
         <div class="me-fields">
           <div id="accountLine"></div>
+          <div id="statusNote"></div>
           <label id="guestName">Guest name <input id="name" maxlength="20" placeholder="Enter a name"></label>
           <div class="row">
             <label class="btn" for="photo">📷 Use a photo</label>
@@ -134,12 +135,49 @@
       <label>Username <input name="username" autocomplete="username" required minlength="3" maxlength="20" pattern="[A-Za-z0-9_\-]+"></label>
       <label>Password <input name="password" type="password" autocomplete="current-password" required minlength="6"></label>
       <label id="codeField" class="hidden">Community code <input name="code" autocomplete="off"></label>
+      <div id="signupExtra" class="hidden">
+        <div class="label">Birth month and year</div>
+        <div class="birthrow">
+          <select name="birthMonth"><option value="">Month</option></select>
+          <select name="birthYear"><option value="">Year</option></select>
+        </div>
+        <p class="muted small">Players must be 12 or older to make an account. Under-18s need a parent's OK before their account is switched on.</p>
+        <label><span id="emailLabel">Recovery email (optional, for password resets)</span> <input name="email" type="email" autocomplete="email" maxlength="254"></label>
+        <p class="muted small">By signing up you agree to our <a href="/privacy" data-nav target="_blank">privacy notice</a>.</p>
+      </div>
       <p id="authError" class="error"></p>
       <div class="row">
         <button class="primary" id="authSubmit" value="go">Log in</button>
         <button type="button" class="ghost" id="authSwitch">Need an account? Sign up</button>
         <button type="button" class="ghost" id="authCancel">Cancel</button>
       </div>
+      <p class="small" id="forgotLine"><a href="#" id="forgotLink">Forgot your password?</a></p>
+    </form>
+  </dialog>
+
+  <dialog id="forgotDialog">
+    <form id="forgotForm" method="dialog">
+      <h2>Forgot your password?</h2>
+      <p class="muted">Enter your username or recovery email. If the account has a recovery email, we'll send a reset link. No email on the account? An admin can give you a reset link instead.</p>
+      <label>Username or email <input name="who" required maxlength="254" autocomplete="username"></label>
+      <p id="forgotMsg" class="muted"></p>
+      <div class="row">
+        <button class="primary" value="go">Send reset link</button>
+        <button type="button" class="ghost" onclick="this.closest('dialog').close()">Close</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="birthDialog">
+    <form id="birthForm" method="dialog">
+      <h2>One quick question</h2>
+      <p class="muted">To keep younger players safe, we now ask everyone for their birth month and year. It's never shown to other players.</p>
+      <div class="birthrow">
+        <select name="birthMonth" required><option value="">Month</option></select>
+        <select name="birthYear" required><option value="">Year</option></select>
+      </div>
+      <p id="birthError" class="error"></p>
+      <div class="row"><button class="primary" value="go">Save</button></div>
     </form>
   </dialog>
 
@@ -158,6 +196,7 @@
     </form>
   </dialog>
 
+  <footer class="sitefoot"><a href="/privacy" data-nav>Privacy</a> · <a href="/support" data-nav>Support</a></footer>
   <div id="toast" class="toast hidden"></div>
   <script type="module" src="/app.js"></script>
 </body>

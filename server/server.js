@@ -11,9 +11,10 @@ import {
   SEATS, MODES, createMatch, startHand, legalMoves, play, pass, botMove, viewFor, parseTile, isDouble,
   fullSet, tileId, shuffle as shuffleTiles, maxSlam,
 } from './engine.js';
-import { q, tx } from './db.js';
+import { q, tx, logActivity } from './db.js';
 import * as auth from './auth.js';
 import { ratingChanges, START } from './ratings.js';
+import { sendMail, mailEnabled } from './mail.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -41,6 +42,9 @@ const SHOUTS = { bam: 'BAM! 💥', tek: 'Tek dat!', pass: 'Knock knock ✊', six
 const BAD_WORDS = ['fuck', 'shit', 'bitch', 'cunt', 'nigger', 'faggot', 'bombo', 'bumbo', 'rassclaat', 'rasshole', 'pussy', 'dick']; // extend as needed
 
 const secureRandom = () => crypto.randomInt(0, 2 ** 32) / 2 ** 32;
+const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/$/, ''); // e.g. https://dominoes.tkcinnovate.com (used in emailed links)
+const CONTACT_EMAIL = process.env.CONTACT_EMAIL || '';
+const OPERATOR_NAME = process.env.OPERATOR_NAME || 'TKC Innovate';
 const PATREON_URL = process.env.PATREON_URL || '';
 const PAYPAL_URL = process.env.PAYPAL_URL || '';
 const isSupporter = (row) => !!row && Number(row.supporter_until || 0) > Date.now();
@@ -80,8 +84,18 @@ const getRating = (accountId, mode) =>
   q.get('SELECT rating, games, wins FROM ratings WHERE user_id = ? AND mode = ?', accountId, mode) || { rating: START, games: 0, wins: 0 };
 
 function meFor(u) {
-  return { key: u.accountId ? null : u.key, name: u.name, guest: !u.accountId, role: u.role, avatar: publicAvatar(u), accountId: u.accountId };
+  return {
+    key: u.accountId ? null : u.key, name: u.name, guest: !u.accountId, role: u.role, avatar: publicAvatar(u), accountId: u.accountId, ageGroup: u.ageGroup || 'guest',
+    timeout: timedOut(u) ? { until: u.timeoutUntil, reason: u.timeoutReason || '' } : null,
+  };
 }
+// Only signed-in adults may upload a photo or type in chat. Juniors, accounts waiting for parent consent,
+// accounts without a birth date, and guests (whose age we don't know) use emojis and quick shouts.
+// Timeouts: the player can log in and watch, but not play, chat or shout until it ends.
+const timedOut = (u) => !!u?.timeoutUntil && u.timeoutUntil > Date.now();
+const timeoutMsg = (u) => `You're in a timeout until ${new Date(u.timeoutUntil).toUTCString().replace(' GMT', ' UTC')}${u.timeoutReason ? ` (${u.timeoutReason})` : ''}`;
+const fullAccess = (u) => !!u?.accountId && u.ageGroup === 'adult';
+const canPlayRated = (u) => !!u?.accountId && (u.ageGroup === 'adult' || u.ageGroup === 'junior');
 
 // =====================================================================================
 // Games and tables
@@ -97,7 +111,7 @@ function botSeat(taken = []) {
   return { key: `bot:${shortId()}`, name, emoji, bot: true };
 }
 function seatFor(u, mode) {
-  const s = { key: u.key, accountId: u.accountId, name: u.name, guest: !u.accountId, bot: false, supporter: !!u.supporter };
+  const s = { key: u.key, accountId: u.accountId, name: u.name, guest: !u.accountId, bot: false, supporter: !!u.supporter, adult: fullAccess(u), ratedOk: canPlayRated(u) };
   if (u.accountId) s.rating = Math.round(getRating(u.accountId, mode).rating);
   return s;
 }
@@ -158,7 +172,7 @@ class Game {
   start() {
     if (this.status !== 'waiting') return;
     if (this.seats.some((s) => !s)) throw new Error('Fill every seat first (or add bots)');
-    this.ratedAtStart = this.options.rated && this.seats.every((s) => !s.bot && s.accountId);
+    this.ratedAtStart = this.options.rated && this.seats.every((s) => !s.bot && s.accountId && s.ratedOk);
     this.options.rated = this.ratedAtStart;
     this.status = 'playing';
     this.started = Date.now();
@@ -185,6 +199,7 @@ class Game {
       players: this.seats.map((s) => this.publicSeat(s)),
     };
     if (this.status === 'waiting') return { ...base, isHost: viewerKey === this.hostKey };
+    base.chat = this.chatRule(users.get(viewerKey));
     return { ...base, deadline: this.deadline, ratingDiff: this.ratingDiff, view: viewFor(this.match, seat), deal: this.dealView(seat) };
   }
 
@@ -413,6 +428,8 @@ class Game {
         });
       });
     } catch (e) { console.error('Saving game failed', e); }
+    const summary = `${this.mode === 'partner' ? 'Partners' : 'Cut Throat'}${this.options.rated ? ' rated' : ''} · ${match.scores.join('–')} · game ${this.id}`;
+    accounts.forEach((s, seat) => { if (s) logActivity(winnersSeats.has(seat) ? 'game_won' : 'game_lost', { userId: s.accountId, detail: summary }); });
 
     for (const s of this.seats) { const u = users.get(s.key); if (u?.gameId === this.id) u.gameId = null; }
     this.broadcast();
@@ -430,6 +447,13 @@ class Game {
   }
 
   // ---- chat ----
+  // Free typing only when every human at the table is a signed-in adult; otherwise quick shouts only.
+  chatRule(u) {
+    if (!u?.accountId) return { allowed: false, reason: 'guest' };
+    if (!fullAccess(u)) return { allowed: false, reason: 'junior' };
+    if (this.seats.some((s) => s && !s.bot && !s.adult)) return { allowed: false, reason: 'table' };
+    return { allowed: true };
+  }
   canSee(u, ws) { return this.seatOf(u.key) >= 0 || this.spectators.has(ws); }
   systemChat(text) { this.pushChat({ id: shortId(), system: true, text, ts: Date.now() }); }
   pushChat(m) { this.chat.push(m); if (this.chat.length > 200) this.chat.shift(); this.toAll({ type: 'chat', gameId: this.id, msg: m }); }
@@ -450,7 +474,7 @@ class Game {
 
 function quickGame(keys, mode, extra = {}) {
   const seatsOrder = mode === 'partner' ? [keys[0], keys[2], keys[1], keys[3]] : keys; // first two seekers become partners
-  const allAccounts = keys.every((k) => users.get(k)?.accountId);
+  const allAccounts = keys.every((k) => canPlayRated(users.get(k)));
   const g = new Game({ mode, rated: allAccounts, visibility: 'quick', ...extra });
   seatsOrder.forEach((k, i) => { const u = users.get(k); g.seats[i] = seatFor(u, mode); u.gameId = g.id; unqueue(k); });
   g.start();
@@ -505,16 +529,19 @@ function attachUser(ws, req, msg) {
   if (account) {
     const key = `a:${account.id}`;
     u = users.get(key) || { key, sockets: new Set(), gameId: null };
-    Object.assign(u, { accountId: account.id, name: account.username, role: account.role, muted: !!account.muted, avatar: accountAvatar(account), supporter: isSupporter(account) });
+    Object.assign(u, { accountId: account.id, name: account.username, role: account.role, muted: !!account.muted, avatar: accountAvatar(account), supporter: isSupporter(account), ageGroup: auth.ageGroup(account),
+      timeoutUntil: account.timeout_until || 0, timeoutReason: account.timeout_reason || '' });
+    q.run('UPDATE users SET last_seen = ? WHERE id = ?', Date.now(), account.id);
   } else {
     const key = typeof msg.token === 'string' && msg.token.length >= 8 ? `g:${msg.token.slice(0, 64)}` : `g:${crypto.randomUUID()}`;
     u = users.get(key) || { key, sockets: new Set(), gameId: null, pid: shortId(), avatar: null };
-    u.accountId = null; u.role = 'guest'; u.muted = false;
+    u.accountId = null; u.role = 'guest'; u.muted = false; u.ageGroup = 'guest';
     u.name = String(msg.name || '').trim().slice(0, 20) || u.name || `Guest-${u.pid.slice(0, 4)}`;
-    if (msg.avatar) u.avatar = parseAvatar(msg.avatar) || u.avatar;
+    if (msg.avatar) { const a = parseAvatar(msg.avatar); if (a?.emoji) u.avatar = a; } // guests: emoji only, never photos
     guestByPid.set(u.pid, u);
   }
   users.set(u.key, u);
+  if (!u.sockets.size) u.onlineSince = Date.now();
   u.sockets.add(ws);
   ws.userKey = u.key;
   return u;
@@ -533,11 +560,13 @@ function handle(ws, req, msg) {
   if (!u) return send(ws, { type: 'error', message: 'Say hello first' });
   const err = (message) => send(ws, { type: 'error', message });
   const game = () => games.get(msg.gameId);
+  if (timedOut(u) && ['seek', 'playBots', 'createTable', 'sit', 'startTable', 'chat', 'shout', 'move', 'pick', 'wash', 'shuffleDone'].includes(msg.type)) return err(timeoutMsg(u));
 
   switch (msg.type) {
     case 'profile': {
       const av = msg.avatar ? parseAvatar(msg.avatar) : null;
       if (msg.avatar && !av) return err('That picture is too big or not an image');
+      if (av?.img && !fullAccess(u)) return err('Photos are for adult accounts — pick an emoji instead');
       if (u.accountId) {
         if (av?.img) q.run('UPDATE users SET avatar_img = ?, avatar_mime = ?, avatar_ver = ?, avatar_emoji = NULL WHERE id = ?', av.img, av.mime, av.ver, u.accountId);
         else if (av?.emoji) q.run('UPDATE users SET avatar_emoji = ?, avatar_img = NULL, avatar_mime = NULL, avatar_ver = NULL WHERE id = ?', av.emoji, u.accountId);
@@ -646,7 +675,10 @@ function handle(ws, req, msg) {
     // ---- chat ----
     case 'chat': {
       const g = game(); if (!g || !g.canSee(u, ws)) return;
-      if (!u.accountId) return err('Sign up to chat (guests can use quick shouts)');
+      const rule = g.chatRule(u);
+      if (!rule.allowed) {
+        return err({ guest: 'Sign up to chat (guests can use quick shouts)', junior: 'Junior accounts use the quick shouts', table: 'Chat is off at tables with junior players or guests — use the quick shouts' }[rule.reason]);
+      }
       if (u.muted) return err('You are muted');
       const now = Date.now();
       if (now - (u.lastChat || 0) < 1500) return err('Slow down a little');
@@ -669,6 +701,7 @@ function handle(ws, req, msg) {
       const m = g.chat.find((x) => x.id === msg.msgId);
       if (!m || !m.fromId) return;
       q.run('INSERT INTO reports (created, reporter_id, reported_id, game_id, message) VALUES (?,?,?,?,?)', Date.now(), u.accountId, m.fromId, g.id, m.text);
+      logActivity('report', { userId: m.fromId, actorId: u.accountId, detail: `reported chat in game ${g.id}: “${m.text}”` });
       send(ws, { type: 'info', message: 'Thanks — an admin will review it.' });
       break;
     }
@@ -753,6 +786,26 @@ function kickAccount(accountId) {
   else if (g) g.stand(u);
 }
 
+// Delete an account: remove the user (ratings, sessions, tournament entries cascade) and
+// replace their name in saved games and chat with "deleted player", so nothing identifies them.
+function deleteAccount(id) {
+  const u = q.get('SELECT username FROM users WHERE id = ?', id);
+  if (!u) return;
+  kickAccount(id);
+  for (const g of games.values()) g.seats.forEach((s) => { if (s?.accountId === id) { s.accountId = null; s.name = 'deleted player'; s.guest = true; } });
+  tx(() => {
+    for (const g of q.all('SELECT g.id, g.data FROM games g JOIN game_players gp ON gp.game_id = g.id WHERE gp.user_id = ?', id)) {
+      const d = JSON.parse(g.data);
+      d.players = d.players.map((p) => (p.accountId === id ? { ...p, name: 'deleted player', accountId: null, guest: true, emoji: '👤' } : p));
+      if (d.chat) d.chat = d.chat.filter((c) => c.fromId !== id);
+      q.run('UPDATE games SET data = ? WHERE id = ?', JSON.stringify(d), g.id);
+    }
+    q.run('DELETE FROM reports WHERE reported_id = ? OR reporter_id = ?', id, id);
+    q.run('DELETE FROM users WHERE id = ?', id);
+  });
+  users.delete(`a:${id}`);
+}
+
 async function api(req, res, urlPath, url) {
   const cookies = auth.parseCookies(req.headers.cookie);
   const me = auth.userFromToken(cookies.sid);
@@ -764,8 +817,12 @@ async function api(req, res, urlPath, url) {
 
   if (urlPath === '/api/me') {
     return json(res, 200, {
-      user: me && { id: me.id, username: me.username, role: me.role, avatar: accountAvatar(me), supporter: isSupporter(me), supporterUntil: me.supporter_until || 0 },
+      user: me && {
+        id: me.id, username: me.username, role: me.role, avatar: accountAvatar(me), supporter: isSupporter(me), supporterUntil: me.supporter_until || 0,
+        ageGroup: auth.ageGroup(me), email: me.email || '', needsBirth: !me.birth_year,
+      },
       signupCode: !!auth.SIGNUP_CODE, support: { patreon: PATREON_URL, paypal: PAYPAL_URL },
+      mail: mailEnabled, contact: CONTACT_EMAIL, operator: OPERATOR_NAME, minAge: auth.MIN_AGE,
     });
   }
   if (urlPath === '/api/support') {
@@ -777,24 +834,77 @@ async function api(req, res, urlPath, url) {
     });
   }
   if (urlPath === '/api/signup' && M === 'POST') {
-    const token = auth.signup(await readBody(req));
+    const b = await readBody(req);
+    const token = auth.signup(b);
+    const nu = q.get('SELECT id, status FROM users WHERE username = ?', String(b.username).trim());
+    logActivity('signup', { userId: nu?.id, detail: nu?.status === 'pending' ? 'junior account — waiting for parent consent' : '' });
     return json(res, 200, { ok: true }, { 'Set-Cookie': auth.sessionCookie(token, secure) });
   }
   if (urlPath === '/api/login' && M === 'POST') {
     if (tooManyAttempts(ip)) return json(res, 429, { error: 'Too many attempts. Try again in a few minutes.' });
+    const b = await readBody(req);
+    const target = q.get('SELECT id FROM users WHERE username = ?', String(b.username || '').trim());
     try {
-      const token = auth.login(await readBody(req));
+      const token = auth.login(b);
       failedLogins.delete(ip);
+      logActivity('login', { userId: target?.id });
       return json(res, 200, { ok: true }, { 'Set-Cookie': auth.sessionCookie(token, secure) });
     } catch (e) {
       const [n, t] = failedLogins.get(ip) || [0, Date.now()];
       failedLogins.set(ip, [n + 1, t]);
+      logActivity('login_failed', { userId: target?.id, detail: target ? e.message : `unknown username “${String(b.username || '').slice(0, 30)}”` });
       throw e;
     }
   }
   if (urlPath === '/api/logout' && M === 'POST') {
     auth.logout(cookies.sid);
+    if (me) logActivity('logout', { userId: me.id });
     return json(res, 200, { ok: true }, { 'Set-Cookie': auth.sessionCookie('', secure) });
+  }
+  // ---- password reset & account settings ----
+  if (urlPath === '/api/forgot' && M === 'POST') {
+    if (tooManyAttempts(`forgot:${ip}`)) return json(res, 429, { error: 'Too many requests. Try again in a few minutes.' });
+    const [n, t] = failedLogins.get(`forgot:${ip}`) || [0, Date.now()];
+    failedLogins.set(`forgot:${ip}`, [n + 3, t]); // at most ~5 requests per 10 minutes per address
+    if (!mailEnabled) return json(res, 400, { error: 'Email resets aren’t switched on yet — ask an admin for a reset link.' });
+    const b = await readBody(req);
+    const who = String(b.who || '').trim();
+    const u = who && q.get('SELECT * FROM users WHERE (username = ? OR email = ?) AND banned = 0', who, who.toLowerCase());
+    if (u) logActivity('reset_requested', { userId: u.id, detail: u.email ? 'email sent' : 'no recovery email on account' });
+    if (u?.email) {
+      const token = auth.createResetToken(u.id, 60);
+      const base = PUBLIC_URL || `${secure ? 'https' : 'http'}://${req.headers.host}`;
+      sendMail(u.email, 'Reset your dominoes password',
+        `Hi ${u.username},\n\nSomeone (hopefully you) asked to reset the password for "${u.username}" on ${base}.\n\nChoose a new password here (the link works once, for 1 hour):\n${base}/reset?token=${token}\n\nIf you didn't ask for this, you can ignore this email.\n\n— ${OPERATOR_NAME}`).catch((e) => console.error('Reset email failed:', e.message));
+    }
+    // same answer either way, so nobody can find out which usernames or emails exist
+    return json(res, 200, { ok: true, message: 'If that account has a recovery email, a reset link is on its way. No email on the account? Ask an admin for a reset link.' });
+  }
+  if (urlPath === '/api/reset' && M === 'POST') {
+    const b = await readBody(req);
+    const token = auth.resetPassword(b.token, b.password);
+    const who = auth.userFromToken(token);
+    logActivity('password_reset', { userId: who?.id });
+    return json(res, 200, { ok: true }, { 'Set-Cookie': auth.sessionCookie(token, secure) });
+  }
+  if (urlPath.startsWith('/api/account') && M === 'POST') {
+    if (!me) return json(res, 401, { error: 'Sign in first' });
+    const b = await readBody(req);
+    if (urlPath === '/api/account/password') { auth.changePassword(me.id, b.current, b.next); logActivity('password_changed', { userId: me.id }); return json(res, 200, { ok: true }); }
+    if (urlPath === '/api/account/email') { q.run('UPDATE users SET email = ? WHERE id = ?', auth.cleanEmail(b.email), me.id); logActivity('email_changed', { userId: me.id }); return json(res, 200, { ok: true }); }
+    if (urlPath === '/api/account/birth') {
+      auth.setBirth(me.id, b.birthYear, b.birthMonth);
+      const live = users.get(`a:${me.id}`);
+      if (live) { const row = q.get('SELECT * FROM users WHERE id = ?', me.id); live.ageGroup = auth.ageGroup(row); live.avatar = accountAvatar(row); }
+      return json(res, 200, { ok: true });
+    }
+    if (urlPath === '/api/account/delete') {
+      if (!auth.checkPassword(String(b.password || ''), me.pass)) return json(res, 400, { error: 'Wrong password' });
+      if (me.role === 'admin' && q.get("SELECT COUNT(*) AS n FROM users WHERE role = 'admin'").n < 2) return json(res, 400, { error: 'Make someone else an admin before deleting the only admin account' });
+      logActivity('account_deleted', { detail: `${me.username} deleted their own account` });
+      deleteAccount(me.id);
+      return json(res, 200, { ok: true }, { 'Set-Cookie': auth.sessionCookie('', secure) });
+    }
   }
   if (urlPath === '/api/leaderboard') {
     const mode = modeOf(url.searchParams.get('mode'));
@@ -865,9 +975,14 @@ async function api(req, res, urlPath, url) {
     if (!me) return json(res, 401, { error: 'Sign in to join tournaments' });
     const t = q.get('SELECT * FROM tournaments WHERE id = ?', m[1]);
     if (!t || t.status === 'finished') return json(res, 400, { error: 'This tournament is over' });
+    if (m[2] === 'join' && me.timeout_until > Date.now()) return json(res, 403, { error: 'You’re in a timeout and can’t join tournaments right now' });
+    if (m[2] === 'join' && !['adult', 'junior'].includes(auth.ageGroup(me))) {
+      return json(res, 403, { error: auth.ageGroup(me) === 'unknown' ? 'Please add your birth month and year first (on your profile)' : 'Your account is waiting for a parent’s OK — ask an admin' });
+    }
     if (m[2] === 'join' && t.supporters_only && !isSupporter(me) && !isAdmin) return json(res, 403, { error: 'This tournament is for supporters ⭐ — see the Support page to join' });
     if (m[2] === 'join') q.run('INSERT INTO tournament_players (tournament_id, user_id) VALUES (?, ?) ON CONFLICT DO UPDATE SET active = 1', t.id, me.id);
     else q.run('UPDATE tournament_players SET active = 0 WHERE tournament_id = ? AND user_id = ?', t.id, me.id);
+    logActivity(m[2] === 'join' ? 'tournament_join' : 'tournament_withdraw', { userId: me.id, detail: t.name });
     broadcastLobby();
     return json(res, 200, { ok: true });
   }
@@ -885,18 +1000,140 @@ async function api(req, res, urlPath, url) {
     }
     if (urlPath === '/api/admin/users') {
       const s = `%${url.searchParams.get('q') || ''}%`;
-      return json(res, 200, q.all('SELECT id, username, role, banned, muted, created, supporter_until FROM users WHERE username LIKE ? ORDER BY created DESC LIMIT 100', s));
+      const order = { seen: 'COALESCE(last_seen, 0) DESC', name: 'username COLLATE NOCASE', new: 'created DESC' }[url.searchParams.get('sort')] || 'created DESC';
+      return json(res, 200, q.all(`SELECT id, username, role, banned, muted, created, supporter_until, birth_year, birth_month, status, email, last_seen, timeout_until
+        FROM users WHERE username LIKE ? ORDER BY ${order} LIMIT 200`, s)
+        .map(({ birth_year, birth_month, email, ...r }) => ({ ...r, ageGroup: auth.ageGroup({ birth_year, birth_month, status: r.status }), hasEmail: !!email, online: online(`a:${r.id}`) })));
+    }
+    if (urlPath === '/api/admin/overview') {
+      const now = Date.now(); const day = new Date(); day.setHours(0, 0, 0, 0);
+      const onlineNow = [...users.values()].filter((u) => u.sockets.size).map((u) => {
+        const g = u.gameId && games.get(u.gameId);
+        return {
+          name: u.name, accountId: u.accountId, guest: !u.accountId, ageGroup: u.ageGroup || 'guest', since: u.onlineSince || null,
+          doing: g ? `${g.status === 'waiting' ? 'waiting at a table' : 'playing'} ${g.mode === 'partner' ? 'Partners' : 'Cut Throat'}` : 'in the lobby',
+          gameId: g?.id || null, timedOut: timedOut(u),
+        };
+      }).sort((a, b) => Number(b.guest === false) - Number(a.guest === false) || a.name.localeCompare(b.name));
+      const c = (sql, ...a) => q.get(sql, ...a).n;
+      return json(res, 200, {
+        online: onlineNow,
+        counts: {
+          accounts: c('SELECT COUNT(*) AS n FROM users'),
+          newWeek: c('SELECT COUNT(*) AS n FROM users WHERE created > ?', now - 7 * 864e5),
+          activeWeek: c('SELECT COUNT(*) AS n FROM users WHERE last_seen > ?', now - 7 * 864e5),
+          pending: c("SELECT COUNT(*) AS n FROM users WHERE status = 'pending' AND banned = 0"),
+          juniors: q.all('SELECT birth_year, birth_month, status FROM users WHERE banned = 0').filter((r) => ['junior', 'pending'].includes(auth.ageGroup(r))).length,
+          timedOut: c('SELECT COUNT(*) AS n FROM users WHERE timeout_until > ?', now),
+          banned: c('SELECT COUNT(*) AS n FROM users WHERE banned = 1'),
+          gamesToday: c('SELECT COUNT(*) AS n FROM games WHERE finished > ?', day.getTime()),
+          gamesWeek: c('SELECT COUNT(*) AS n FROM games WHERE finished > ?', now - 7 * 864e5),
+          live: [...games.values()].filter((g) => g.status === 'playing').length,
+          reports: c('SELECT COUNT(*) AS n FROM reports WHERE resolved = 0'),
+          guestsOnline: onlineNow.filter((x) => x.guest).length,
+        },
+      });
+    }
+    if ((m = urlPath.match(/^\/api\/admin\/users\/(\d+)$/)) && M === 'GET') {
+      const id = Number(m[1]);
+      const u = q.get('SELECT * FROM users WHERE id = ?', id);
+      if (!u) return json(res, 404, { error: 'No such player' });
+      const live = users.get(`a:${id}`);
+      const g = live?.gameId && games.get(live.gameId);
+      const gamesList = q.all(`SELECT g.id, g.mode, g.rated, g.finished, g.data, gp.seat, gp.won, gp.rating_before, gp.rating_after, g.tournament_id
+        FROM game_players gp JOIN games g ON g.id = gp.game_id WHERE gp.user_id = ? ORDER BY g.finished DESC LIMIT 60`, id).map((r) => {
+        const d = JSON.parse(r.data);
+        return { id: r.id, mode: r.mode, rated: !!r.rated, finished: r.finished, won: !!r.won, tournament: r.tournament_id,
+          players: d.players.map((p) => p.name), teams: d.teams, scores: d.scores, hands: d.hands.length,
+          diff: r.rating_after != null ? Math.round((r.rating_after - r.rating_before) * 10) / 10 : null };
+      });
+      const activity = q.all(`SELECT a.*, x.username AS actor FROM activity a LEFT JOIN users x ON x.id = a.actor_id
+        WHERE a.user_id = ? OR a.actor_id = ? ORDER BY a.ts DESC LIMIT 150`, id, id);
+      const reports = q.all(`SELECT r.created, r.message, r.game_id, r.resolved, x.username AS reporter FROM reports r LEFT JOIN users x ON x.id = r.reporter_id
+        WHERE r.reported_id = ? ORDER BY r.created DESC LIMIT 50`, id);
+      return json(res, 200, {
+        user: {
+          id: u.id, username: u.username, role: u.role, created: u.created, email: u.email || '', ageGroup: auth.ageGroup(u), age: auth.ageOf(u),
+          status: u.status, approvedAt: u.approved_at, banned: !!u.banned, banReason: u.ban_reason || '', muted: !!u.muted,
+          timeoutUntil: u.timeout_until > Date.now() ? u.timeout_until : 0, timeoutReason: u.timeout_reason || '',
+          supporterUntil: u.supporter_until > Date.now() ? u.supporter_until : 0, lastLogin: u.last_login, lastSeen: u.last_seen,
+          online: online(`a:${id}`), currentGame: g ? { id: g.id, status: g.status } : null, avatar: accountAvatar(u),
+        },
+        ratings: Object.fromEntries(MODES.map((mode) => { const r = getRating(id, mode); return [mode, { rating: Math.round(r.rating), games: r.games, wins: r.wins }]; })),
+        games: gamesList, activity, reports,
+      });
+    }
+    if (urlPath === '/api/admin/activity') {
+      const type = url.searchParams.get('type') || '';
+      const who = url.searchParams.get('user') || '';
+      const rows = q.all(`SELECT a.*, u.username AS username, x.username AS actor FROM activity a
+        LEFT JOIN users u ON u.id = a.user_id LEFT JOIN users x ON x.id = a.actor_id
+        WHERE (? = '' OR a.type LIKE ?) AND (? = '' OR u.username LIKE ? OR x.username LIKE ?)
+        ORDER BY a.ts DESC LIMIT 300`, type, `${type}%`, who, `%${who}%`, `%${who}%`);
+      return json(res, 200, rows);
+    }
+    if (urlPath === '/api/admin/pending') {
+      return json(res, 200, q.all("SELECT id, username, created, birth_year, birth_month, email FROM users WHERE status = 'pending' AND banned = 0 ORDER BY created")
+        .map((r) => ({ id: r.id, username: r.username, created: r.created, age: auth.ageOf(r), hasEmail: !!r.email })));
     }
     if ((m = urlPath.match(/^\/api\/admin\/users\/(\d+)$/)) && M === 'POST') {
       const id = Number(m[1]);
-      const { action, days } = await readBody(req);
+      const { action, days, minutes, reason } = await readBody(req);
+      const target = q.get('SELECT username FROM users WHERE id = ?', id);
+      if (!target) return json(res, 404, { error: 'No such player' });
+      const why = String(reason || '').trim().slice(0, 140);
+      const alog = (detail) => logActivity(`admin_${action}`, { userId: id, actorId: me.id, detail });
+      if (action === 'timeout') {
+        if (id === me.id) return json(res, 400, { error: "You can't put yourself in a timeout" });
+        const mins = Math.max(1, Math.min(Number(minutes) || 60, 60 * 24 * 30));
+        const until = Date.now() + mins * 60_000;
+        q.run('UPDATE users SET timeout_until = ?, timeout_reason = ? WHERE id = ?', until, why || null, id);
+        const live = users.get(`a:${id}`);
+        if (live) {
+          live.timeoutUntil = until; live.timeoutReason = why;
+          unqueue(live.key);
+          const g = live.gameId && games.get(live.gameId);
+          if (g?.status === 'playing') g.takeOver(g.seatOf(live.key), 'was put in a timeout');
+          else if (g) g.stand(live);
+          sendUser(live.key, { type: 'welcome', token: null, me: meFor(live) });
+          sendUser(live.key, { type: 'error', message: timeoutMsg(live) });
+        }
+        alog(`${mins >= 1440 ? `${Math.round(mins / 1440)} day(s)` : mins >= 60 ? `${Math.round(mins / 60)} hour(s)` : `${mins} min`}${why ? ` — ${why}` : ''}`);
+        return json(res, 200, { ok: true, until });
+      }
+      if (action === 'untimeout') {
+        q.run('UPDATE users SET timeout_until = 0, timeout_reason = NULL WHERE id = ?', id);
+        const live = users.get(`a:${id}`);
+        if (live) { live.timeoutUntil = 0; live.timeoutReason = ''; sendUser(live.key, { type: 'welcome', token: null, me: meFor(live) }); }
+        alog('timeout ended early');
+        return json(res, 200, { ok: true });
+      }
       if (id === me.id && ['ban', 'unadmin'].includes(action)) return json(res, 400, { error: "You can't do that to yourself" });
+      if (action === 'approve') {
+        alog('parent consent confirmed');
+        q.run("UPDATE users SET status = 'active', approved_at = ? WHERE id = ?", Date.now(), id);
+        const live = users.get(`a:${id}`); if (live) live.ageGroup = auth.ageGroup(q.get('SELECT * FROM users WHERE id = ?', id));
+        return json(res, 200, { ok: true });
+      }
+      if (action === 'resetLink') {
+        alog('reset link created');
+        const token = auth.createResetToken(id, 24 * 60);
+        const base = PUBLIC_URL || `${secure ? 'https' : 'http'}://${req.headers.host}`;
+        return json(res, 200, { ok: true, link: `${base}/reset?token=${token}` });
+      }
+      if (action === 'delete') {
+        if (id === me.id) return json(res, 400, { error: 'Delete your own account from your profile instead' });
+        logActivity('admin_delete', { actorId: me.id, detail: `deleted account “${target.username}”${why ? ` — ${why}` : ''}` });
+        deleteAccount(id);
+        return json(res, 200, { ok: true });
+      }
       if (action === 'supporter') {
         // extend from today, or from their current end date if they're already a supporter
         const row = q.get('SELECT supporter_until FROM users WHERE id = ?', id);
         const d = Math.max(0, Math.min(Number(days) || 0, 3660));
         const until = d ? Math.max(Date.now(), row?.supporter_until || 0) + d * 864e5 : 0;
         q.run('UPDATE users SET supporter_until = ? WHERE id = ?', until, id);
+        alog(d ? `+${d} days (until ${new Date(until).toLocaleDateString()})` : 'supporter removed');
         const live = users.get(`a:${id}`); if (live) live.supporter = until > Date.now();
         return json(res, 200, { ok: true, until });
       }
@@ -907,7 +1144,9 @@ async function api(req, res, urlPath, url) {
       }[action];
       if (!sql) return json(res, 400, { error: 'Unknown action' });
       q.run(sql, id);
-      if (action === 'ban') { q.run('DELETE FROM sessions WHERE user_id = ?', id); kickAccount(id); }
+      if (action === 'ban') { q.run('UPDATE users SET ban_reason = ? WHERE id = ?', why || null, id); q.run('DELETE FROM sessions WHERE user_id = ?', id); kickAccount(id); }
+      if (action === 'unban') q.run('UPDATE users SET ban_reason = NULL WHERE id = ?', id);
+      alog(why);
       const live = users.get(`a:${id}`);
       if (live && (action === 'mute' || action === 'unmute')) live.muted = action === 'mute';
       return json(res, 200, { ok: true });
@@ -979,6 +1218,7 @@ wss.on('connection', (ws, req) => {
   ws.on('close', () => {
     const u = users.get(ws.userKey);
     u?.sockets.delete(ws);
+    if (u?.accountId) q.run('UPDATE users SET last_seen = ? WHERE id = ?', Date.now(), u.accountId);
     games.forEach((g) => g.spectators.delete(ws));
     const g = u?.gameId && games.get(u.gameId);
     // if it's their turn, re-evaluate so the away player is auto-moved after a few seconds

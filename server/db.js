@@ -102,6 +102,31 @@ addCol('users', 'supporter_until', 'INTEGER NOT NULL DEFAULT 0');   // ms timest
 addCol('tournaments', 'supporters_only', 'INTEGER NOT NULL DEFAULT 0');
 addCol('tournaments', 'prize', 'TEXT');
 addCol('tournaments', 'sponsor', 'TEXT');
+addCol('users', 'email', 'TEXT');                    // optional, only for password resets (a parent's, for juniors)
+addCol('users', 'birth_year', 'INTEGER');
+addCol('users', 'birth_month', 'INTEGER');
+addCol('users', 'status', "TEXT NOT NULL DEFAULT 'active'"); // 'active' | 'pending' (junior waiting for parent consent)
+addCol('users', 'approved_at', 'INTEGER');
+db.exec(`CREATE TABLE IF NOT EXISTS password_resets (
+  token_hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires INTEGER NOT NULL
+)`);
+addCol('users', 'last_login', 'INTEGER');
+addCol('users', 'last_seen', 'INTEGER');
+addCol('users', 'timeout_until', 'INTEGER NOT NULL DEFAULT 0');
+addCol('users', 'timeout_reason', 'TEXT');
+addCol('users', 'ban_reason', 'TEXT');
+db.exec(`CREATE TABLE IF NOT EXISTS activity (
+  id INTEGER PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  type TEXT NOT NULL,          -- signup, login, login_failed, logout, reset_requested, password_reset, ...
+  user_id INTEGER,             -- who it's about (null for guests / unknown usernames)
+  actor_id INTEGER,            -- who did it, when different (an admin)
+  detail TEXT
+)`);
+db.exec('CREATE INDEX IF NOT EXISTS activity_ts ON activity(ts)');
+db.exec('CREATE INDEX IF NOT EXISTS activity_user ON activity(user_id)');
 db.exec(`CREATE TABLE IF NOT EXISTS sponsors (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
@@ -122,3 +147,12 @@ export function tx(fn) {
   db.exec('BEGIN');
   try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; }
 }
+
+// Activity log (kept 180 days, then pruned automatically).
+const KEEP_ACTIVITY_DAYS = 180;
+export function logActivity(type, { userId = null, actorId = null, detail = '' } = {}) {
+  try { q.run('INSERT INTO activity (ts, type, user_id, actor_id, detail) VALUES (?,?,?,?,?)', Date.now(), type, userId, actorId, String(detail).slice(0, 300)); }
+  catch (e) { console.error('activity log failed', e.message); }
+}
+const prune = () => q.run('DELETE FROM activity WHERE ts < ?', Date.now() - KEEP_ACTIVITY_DAYS * 864e5);
+prune(); setInterval(prune, 864e5).unref();

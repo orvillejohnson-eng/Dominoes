@@ -10,6 +10,9 @@ let signupNeedsCode = false;
 let token = store.get('dom.token', null);   // guest identity
 let myName = store.get('dom.name', '');
 let myAvatar = store.get('dom.avatar', { emoji: '🙂' });
+if (myAvatar?.img) { myAvatar = { emoji: '🙂' }; store.set('dom.avatar', myAvatar); } // guests no longer keep photos
+let siteInfo = {};
+let myTimeout = null;   // { until, reason } while an admin has put you in a timeout      // from /api/me: mail enabled, contact, min age...
 let skin = store.get('dom.skin', 3);
 let mode = store.get('dom.mode', 'cutthroat');
 let tableTheme = store.get('dom.table', 0);
@@ -48,6 +51,7 @@ function onMessage(msg) {
   switch (msg.type) {
     case 'welcome':
       if (msg.token) { token = msg.token; store.set('dom.token', token); }
+      myTimeout = msg.me.timeout;
       if (msg.me.guest) { myName = msg.me.name; store.set('dom.name', myName); $('#name').value = myName; } else { myAvatar = msg.me.avatar; if (me) { me.avatar = msg.me.avatar; renderUserBox(); } }
       renderProfile();
       break;
@@ -110,15 +114,17 @@ function route() {
   if (p === '/' || p === '') { show('lobby'); if (lastLobby) renderLobby(lastLobby); return; }
   if ((m = p.match(/^\/g\/([\w-]+)/))) { send({ type: 'watch', gameId: m[1] }); return; }
   // old-style links: /<gameId>
-  const PAGES = ['/admin', '/support', '/leaderboard', '/tournaments'];
+  const PAGES = ['/admin', '/support', '/leaderboard', '/tournaments', '/privacy'];
   if ((m = p.match(/^\/([\w]{6,10})$/)) && !PAGES.includes(p)) { history.replaceState(null, '', `/g/${m[1]}`); send({ type: 'watch', gameId: m[1] }); return; }
   show('page');
   if ((m = p.match(/^\/@\/([\w-]+)/))) return pages.profile(m[1]);
   if (p === '/leaderboard') return pages.leaderboard();
   if (p === '/tournaments') return pages.tournaments();
   if ((m = p.match(/^\/tournament\/([\w-]+)/))) return pages.tournament(m[1]);
-  if (p === '/admin') return pages.admin();
+  if (p === '/admin' || p.startsWith('/admin/')) return pages.admin(p.slice('/admin'.length));
   if (p === '/support') return pages.support();
+  if (p === '/privacy') return pages.privacy(siteInfo);
+  if (p === '/reset') return pages.resetPassword(new URLSearchParams(location.search).get('token'), async () => { await loadMe(); reconnect(); });
   pages.notFound();
 }
 window.addEventListener('popstate', route);
@@ -132,10 +138,54 @@ document.addEventListener('click', (e) => {
 // ---------- accounts ----------
 async function loadMe() {
   const r = await api('/api/me').catch(() => ({ user: null }));
-  me = r.user; signupNeedsCode = r.signupCode;
+  me = r.user; signupNeedsCode = r.signupCode; siteInfo = r;
   if (me) myAvatar = me.avatar;
   renderUserBox(); renderProfile();
+  if (me?.needsBirth) openBirth();
 }
+const isAdultAccount = () => me?.ageGroup === 'adult';
+
+// birth month/year pickers (sign-up and the one-time question for older accounts)
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+function fillBirthSelects(form) {
+  const ms = form.querySelector('[name=birthMonth]'); const ys = form.querySelector('[name=birthYear]');
+  if (ms.options.length > 1) return;
+  MONTHS.forEach((m, i) => ms.append(new Option(m, i + 1)));
+  const y = new Date().getFullYear();
+  for (let yr = y - 12; yr >= y - 100; yr--) ys.append(new Option(yr, yr));
+  ys.onchange = () => updateEmailLabel(form);
+}
+function updateEmailLabel(form) {
+  const lab = form.querySelector('#emailLabel'); if (!lab) return;
+  const yr = Number(form.birthYear.value);
+  const minor = yr && new Date().getFullYear() - yr < 19;
+  lab.textContent = minor ? 'Parent’s email (optional, for password resets)' : 'Recovery email (optional, for password resets)';
+}
+function openBirth() {
+  const f = $('#birthForm'); fillBirthSelects(f); $('#birthError').textContent = '';
+  if (!$('#birthDialog').open) $('#birthDialog').showModal();
+}
+$('#birthForm').onsubmit = async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  try {
+    await api('/api/account/birth', { birthYear: f.birthYear.value, birthMonth: f.birthMonth.value });
+    $('#birthDialog').close();
+    await loadMe(); reconnect();
+  } catch (err) { $('#birthError').textContent = err.message; }
+};
+$('#birthDialog').addEventListener('cancel', (e) => { if (me?.needsBirth) e.preventDefault(); }); // must answer once
+$('#forgotLink').onclick = (e) => {
+  e.preventDefault();
+  $('#authDialog').close();
+  $('#forgotMsg').textContent = siteInfo.mail ? '' : 'Email resets aren’t switched on yet. Ask an admin for a reset link.';
+  $('#forgotDialog').showModal();
+};
+$('#forgotForm').onsubmit = async (e) => {
+  e.preventDefault();
+  try { const r = await api('/api/forgot', { who: e.target.who.value }); $('#forgotMsg').textContent = r.message; }
+  catch (err) { $('#forgotMsg').textContent = err.message; }
+};
 function renderUserBox() {
   const box = $('#userBox'); box.replaceChildren();
   $('#navAdmin').classList.toggle('hidden', me?.role !== 'admin');
@@ -159,6 +209,10 @@ export function openAuth(m = 'login') {
   $('#authSubmit').textContent = m === 'login' ? 'Log in' : 'Sign up';
   $('#authSwitch').textContent = m === 'login' ? 'Need an account? Sign up' : 'Have an account? Log in';
   $('#codeField').classList.toggle('hidden', !(m === 'signup' && signupNeedsCode));
+  $('#signupExtra').classList.toggle('hidden', m !== 'signup');
+  $('#forgotLine').classList.toggle('hidden', m !== 'login');
+  f.birthMonth.required = f.birthYear.required = m === 'signup';
+  if (m === 'signup') { fillBirthSelects(f); updateEmailLabel(f); }
   f.password.autocomplete = m === 'login' ? 'current-password' : 'new-password';
   $('#authError').textContent = '';
   $('#authDialog').showModal();
@@ -170,11 +224,11 @@ $('#authForm').onsubmit = async (e) => {
   e.preventDefault();
   const f = e.target;
   try {
-    await api(`/api/${authMode}`, { username: f.username.value, password: f.password.value, code: f.code.value });
+    await api(`/api/${authMode}`, { username: f.username.value, password: f.password.value, code: f.code.value, birthYear: f.birthYear.value, birthMonth: f.birthMonth.value, email: f.email.value });
     $('#authDialog').close(); f.reset();
     await loadMe();
     // carry a guest emoji/photo over to a brand-new account
-    if (authMode === 'signup' && !store.get('dom.avatarSynced', false) && store.get('dom.avatar', null)) { pendingAvatarSync = store.get('dom.avatar'); }
+    if (authMode === 'signup' && store.get('dom.avatar', null)?.emoji) { pendingAvatarSync = store.get('dom.avatar'); }
     reconnect();
     toast(authMode === 'signup' ? `Welcome, ${me.username}!` : `Welcome back, ${me.username}`, 'ok');
   } catch (err) { $('#authError').textContent = err.message; }
@@ -198,6 +252,13 @@ function renderProfile() {
   $$('#modes button').forEach((b) => b.classList.toggle('on', b.dataset.mode === mode));
   $('#modeBlurb').textContent = MODE_INFO[mode].blurb;
   $('#guestName').classList.toggle('hidden', !!me);
+  const photoOk = isAdultAccount();
+  $('label[for=photo]').classList.toggle('hidden', !photoOk);
+  const note = $('#statusNote'); note.replaceChildren(); note.className = 'small';
+  if (myTimeout && myTimeout.until > Date.now()) note.append(el('div', 'pendingnote', `⏸ You're in a timeout until ${new Date(myTimeout.until).toLocaleString()}${myTimeout.reason ? ` — ${myTimeout.reason}` : ''}. You can watch games, but not play or chat until then.`));
+  if (me?.ageGroup === 'pending') note.append(el('div', 'pendingnote', '⏳ Your account is waiting for a parent’s OK. Ask your parent or teacher to tell the site admin. Until then you can play casual games.'));
+  else if (me && !photoOk) note.append(el('div', 'muted', 'Emoji avatars only on junior accounts.'));
+  else if (!me) note.append(el('div', 'muted', 'Guests pick an emoji. Sign up (adults) to use a photo.'));
   const line = $('#accountLine'); line.replaceChildren();
   if (me) { line.append('Signed in as ', userLink(me.username)); }
   else {
@@ -998,8 +1059,14 @@ function renderGameMeta() {
   $('#shouts').classList.toggle('hidden', !seated);
   $('#resign').classList.toggle('hidden', !(seated && view.winner == null));
   const inp = $('#chatInput');
-  inp.disabled = !me;
-  inp.placeholder = me ? 'Say something nice…' : 'Sign up to chat — guests can use the shout buttons';
+  const rule = state.chat || { allowed: !!me };
+  inp.disabled = !rule.allowed;
+  $('#chatForm button').disabled = !rule.allowed;
+  inp.placeholder = rule.allowed ? 'Say something nice…' : {
+    guest: 'Sign up to chat — guests use the shout buttons',
+    junior: 'Junior accounts use the shout buttons',
+    table: 'Chat is off at tables with juniors or guests — use the shouts',
+  }[rule.reason] || 'Chat is off';
 }
 
 // ---------- clock ----------
@@ -1041,5 +1108,5 @@ const slamSound = (v = 1) => { noise(0.18, 1200, 1.2 * v); thump(140, 38, 0.35, 
 
 document.addEventListener('pointerdown', unlockAudio, { once: true });
 renderProfile();
-pages.init({ send, navigate, getMe: () => me, openAuth, show, unlock: () => unlockAudio() });
+pages.init({ send, navigate, getMe: () => me, openAuth, show, unlock: () => unlockAudio(), reload: async () => { await loadMe(); reconnect(); }, siteInfo: () => siteInfo });
 loadMe().then(connect);

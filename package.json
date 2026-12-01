@@ -13,6 +13,7 @@
     "node": ">=22.13"
   },
   "dependencies": {
+    "nodemailer": "^7.0.13",
     "ws": "^8.18.0"
   }
 }

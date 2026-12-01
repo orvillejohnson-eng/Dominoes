@@ -50,6 +50,9 @@ export async function profile(name) {
     }
     wrap.append(cards);
 
+    const me = ctx.getMe();
+    if (me && me.username.toLowerCase() === u.username.toLowerCase()) wrap.append(accountSettings(me));
+
     wrap.append(el('h3', 'mt', 'Recent games'));
     if (!u.recent.length) { wrap.append(el('p', 'muted', 'No games yet.')); return; }
     const t = el('table', 'list');
@@ -68,6 +71,78 @@ export async function profile(name) {
     }
     wrap.append(t);
   } catch (e) { errorBox(wrap, e); }
+}
+
+function accountSettings(me) {
+  const box = el('details', 'createbox settings');
+  box.append(el('summary', '', '⚙ Account settings'));
+  const msg = (form, text, ok) => { const p = form.querySelector('.formmsg'); p.textContent = text; p.className = `formmsg ${ok ? 'ok-tag' : 'error'}`; };
+
+  const pw = el('form', 'grid-form');
+  pw.innerHTML = `<label>Current password <input name="current" type="password" autocomplete="current-password" required></label>
+    <label>New password <input name="next" type="password" autocomplete="new-password" minlength="6" required></label>
+    <button class="primary">Change password</button><p class="formmsg"></p>`;
+  pw.onsubmit = async (e) => { e.preventDefault(); try { await api('/api/account/password', Object.fromEntries(new FormData(pw))); pw.reset(); msg(pw, 'Password changed ✓', true); } catch (err) { msg(pw, err.message); } };
+
+  const em = el('form', 'grid-form');
+  const junior = me.ageGroup !== 'adult';
+  em.innerHTML = `<label>${junior ? 'Parent’s email' : 'Recovery email'} (for password resets) <input name="email" type="email" maxlength="254" placeholder="none"></label>
+    <button class="primary">Save email</button><p class="formmsg"></p>`;
+  em.email.value = me.email || '';
+  em.onsubmit = async (e) => { e.preventDefault(); try { await api('/api/account/email', { email: em.email.value }); msg(em, em.email.value ? 'Saved ✓ — reset links will go here' : 'Email removed ✓', true); } catch (err) { msg(em, err.message); } };
+
+  const del = el('form', 'grid-form');
+  del.innerHTML = `<label>Delete my account — type your password to confirm <input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="ghost danger">Delete my account forever</button><p class="formmsg"></p>`;
+  del.onsubmit = async (e) => {
+    e.preventDefault();
+    const b = del.querySelector('button');
+    if (!b.dataset.armed) { b.dataset.armed = '1'; b.textContent = 'Click again: this cannot be undone'; return; }
+    try { await api('/api/account/delete', { password: del.password.value }); await ctx.reload(); ctx.navigate('/'); } catch (err) { msg(del, err.message); b.dataset.armed = ''; b.textContent = 'Delete my account forever'; }
+  };
+  box.append(el('h4', '', 'Password'), pw, el('h4', '', 'Email'), em, el('h4', '', 'Delete account'),
+    el('p', 'muted small', 'Removes your account, ratings and photo. Your name is replaced with “deleted player” in old games.'), del);
+  return box;
+}
+
+// ---------------- password reset (link from email or an admin) ----------------
+export function resetPassword(token, done) {
+  const wrap = frame('Choose a new password');
+  if (!token) { wrap.append(el('p', 'error', 'This link is missing its code. Ask for a new reset link.')); return; }
+  const f = el('form', 'grid-form narrow');
+  f.innerHTML = `<label>New password <input name="password" type="password" autocomplete="new-password" minlength="6" required></label>
+    <label>Type it again <input name="again" type="password" autocomplete="new-password" minlength="6" required></label>
+    <button class="primary">Save new password</button><p class="formmsg"></p>`;
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const p = f.querySelector('.formmsg');
+    if (f.password.value !== f.again.value) { p.className = 'formmsg error'; p.textContent = 'The two passwords don’t match'; return; }
+    try {
+      await api('/api/reset', { token, password: f.password.value });
+      history.replaceState(null, '', '/');
+      await done();
+      toast('Password changed — you’re signed in ✓', 'ok');
+      ctx.navigate('/');
+    } catch (err) { p.className = 'formmsg error'; p.textContent = err.message; }
+  };
+  wrap.append(el('p', 'muted', 'Pick something you’ll remember (at least 6 characters). You’ll be signed in afterwards.'), f);
+}
+
+// ---------------- privacy notice ----------------
+export function privacy(info = {}) {
+  const wrap = frame('Privacy notice');
+  const who = info.operator || 'the site operator';
+  const contact = info.contact ? `email ${info.contact}` : 'contact the site admin';
+  const sections = [
+    ['Who runs this site', `This dominoes site is run by ${who} for our community. Questions, or a request to see or delete data: ${contact}.`],
+    ['What we store', 'Your username, a scrambled (hashed) password, your birth month and year, your avatar (an emoji, or a photo for adult accounts), your games, ratings and tournament results, chat messages typed at adult tables, reports, and an optional recovery email. If you support us, the end date of your supporter perks. Guests are not stored: a random code in your browser remembers your guest name.'],
+    ['Why', 'To run your account and games, show ratings and replays, keep chat safe, let you reset your password, and give supporter perks. We do not sell data or show adverts, and we do not use tracking cookies: the only cookie keeps you signed in.'],
+    ['Children', 'You must be 12 or older to make an account. Accounts for under-18s stay switched off until a parent or guardian has agreed (through the school, club or the admin). Junior accounts cannot upload photos or type in chat, and chat is turned off at any table with a junior or a guest. Parents can ask to see, change or delete their child’s data at any time.'],
+    ['Payments', 'Support payments go through Patreon or PayPal, which have their own privacy policies; we only see the payer’s name and note. Junior accounts don’t pay: a parent can support on their behalf.'],
+    ['Your choices', 'You can change your password and recovery email, or delete your account, from your profile’s Account settings. Deleting removes your account, ratings and photo, and replaces your name with “deleted player” in old games.'],
+    ['Where data lives', 'On our server in the United States (Amazon Lightsail), with nightly backups kept for 14 days.'],
+  ];
+  for (const [h, t] of sections) wrap.append(el('h3', 'mt', h), el('p', '', t));
 }
 
 // ---------------- leaderboard ----------------
@@ -346,66 +421,301 @@ export async function tournament(id) {
 }
 
 // ---------------- admin ----------------
-export async function admin() {
+// /admin              overview: who's online, numbers, things waiting for you
+// /admin/players      everyone (search, sort) → /admin/players/<id> details, game log, activity, actions
+// /admin/activity     activity log
+// /admin/moderation   juniors waiting for consent + reported chat
+// /admin/sponsors     sponsors
+const ACT_LABEL = {
+  signup: '🆕 signed up', login: '🔓 logged in', login_failed: '⚠️ failed login', logout: '🚪 logged out',
+  reset_requested: '📧 asked for a password reset', password_reset: '🔑 reset password', password_changed: '🔑 changed password',
+  email_changed: '📧 changed recovery email', account_deleted: '🗑 account deleted', report: '⚑ was reported',
+  game_won: '🏆 won a game', game_lost: '🎲 lost a game', tournament_join: '🏟 joined tournament', tournament_withdraw: '🏟 left tournament',
+  admin_timeout: '⏸ put in timeout', admin_untimeout: '▶ timeout ended', admin_ban: '⛔ removed (banned)', admin_unban: '✅ unbanned',
+  admin_mute: '🔇 muted', admin_unmute: '🔊 unmuted', admin_approve: '✅ junior approved', admin_resetLink: '🔑 reset link made',
+  admin_delete: '🗑 account deleted by admin', admin_supporter: '⭐ supporter changed', admin_admin: '🛡 made admin', admin_unadmin: '🛡 admin removed',
+};
+const fmtSince = (ts) => (ts ? timeAgo(ts) : '—');
+const AGE_TAG = { adult: null, junior: ['JUNIOR', 'age-junior'], pending: ['WAITING FOR PARENT', 'age-pending'], unknown: ['NO BIRTH DATE', 'age-unknown'], guest: ['GUEST', ''] };
+function ageTag(g) { const t = AGE_TAG[g]; return t ? el('span', `tag ${t[1]}`, t[0]) : null; }
+const playerLink = (id, name) => link(`/admin/players/${id}`, name, 'strong');
+
+export async function admin(sub = '') {
   const wrap = frame('Admin');
   if (ctx.getMe()?.role !== 'admin') { wrap.append(el('p', 'muted', 'Admins only.')); return; }
-  const act = async (id, action) => { try { await api(`/api/admin/users/${id}`, { action }); toast(`Done: ${action}`, 'ok'); admin(); } catch (e) { toast(e.message); } };
-
-  wrap.append(el('h3', '', 'Reported chat messages'));
+  const [section, id] = sub.split('/').filter(Boolean);
+  const tabs = el('div', 'tabs wide admintabs');
+  for (const [key, label] of [['', 'Overview'], ['players', 'Players'], ['activity', 'Activity log'], ['moderation', 'Moderation'], ['sponsors', 'Sponsors']]) {
+    const a = link(`/admin${key ? `/${key}` : ''}`, label, `tabbtn${(section || '') === key ? ' on' : ''}`);
+    tabs.append(a);
+  }
+  wrap.append(tabs);
+  const body = el('div'); wrap.append(body);
   try {
-    const reports = await api('/api/admin/reports');
-    if (!reports.length) wrap.append(el('p', 'muted', 'No open reports. 🎉'));
-    else {
-      const t = el('table', 'list');
-      t.innerHTML = '<tr><th>When</th><th>Player</th><th>Message</th><th>Reported by</th><th></th></tr>';
-      for (const r of reports) {
-        const tr = el('tr');
-        const who = el('td'); who.append(userLink(r.reported || '?')); if (r.muted) who.append(el('span', 'tag', 'muted')); if (r.banned) who.append(el('span', 'tag danger', 'banned'));
-        const btns = el('td', 'btns');
-        const mk = (label, fn, cls = 'ghost small') => { const b = el('button', cls, label); b.onclick = fn; btns.append(b); };
-        mk(r.muted ? 'Unmute' : 'Mute', () => act(r.reported_id, r.muted ? 'unmute' : 'mute'));
-        mk(r.banned ? 'Unban' : 'Ban', () => act(r.reported_id, r.banned ? 'unban' : 'ban'), 'ghost small danger');
-        mk('Dismiss', async () => { await api(`/api/admin/reports/${r.id}/resolve`, {}); admin(); });
-        const g = el('td'); g.append(el('q', '', r.message), ' ', link(`/g/${r.game_id}`, 'game'));
-        tr.append(el('td', 'muted', timeAgo(r.created)), who, g, el('td', '', r.reporter || '?'), btns);
-        t.append(tr);
-      }
-      wrap.append(t);
-    }
-  } catch (e) { errorBox(wrap, e); }
+    if (!section) await adminOverview(body);
+    else if (section === 'players' && id) await adminPlayer(body, Number(id));
+    else if (section === 'players') await adminPlayers(body);
+    else if (section === 'activity') await adminActivity(body);
+    else if (section === 'moderation') await adminModeration(body);
+    else if (section === 'sponsors') await adminSponsors(body);
+  } catch (e) { errorBox(body, e); }
+}
 
-  wrap.append(el('h3', 'mt', 'Players'));
-  const search = el('input'); search.placeholder = 'Search usernames…';
-  const res = el('div');
-  wrap.append(search, res);
-  async function find() {
-    const users = await api(`/api/admin/users?q=${encodeURIComponent(search.value)}`);
+async function adminAct(id, action, extra = {}) {
+  try { const r = await api(`/api/admin/users/${id}`, { action, ...extra }); toast('Done ✓', 'ok'); return r; } catch (e) { toast(e.message); return null; }
+}
+
+async function adminOverview(body) {
+  const draw = async () => {
+    const o = await api('/api/admin/overview');
+    body.replaceChildren();
+    const c = o.counts;
+    const stats = el('div', 'statgrid');
+    const stat = (n, label, href, warn) => { const b = el(href ? 'a' : 'div', `stat${warn && n ? ' warn' : ''}`); if (href) { b.href = href; b.dataset.nav = ''; } b.append(el('div', 'statn', String(n)), el('div', 'muted small', label)); stats.append(b); };
+    stat(o.online.length, `online now (${c.guestsOnline} guests)`);
+    stat(c.live, 'games being played');
+    stat(c.accounts, 'accounts', '/admin/players');
+    stat(c.newWeek, 'new this week', '/admin/players');
+    stat(c.activeWeek, 'active this week');
+    stat(c.gamesToday, `games today (${c.gamesWeek} this week)`);
+    stat(c.pending, 'juniors waiting for a parent', '/admin/moderation', true);
+    stat(c.reports, 'chat reports to review', '/admin/moderation', true);
+    stat(c.timedOut, 'in timeout', '/admin/players');
+    stat(c.banned, 'removed (banned)', '/admin/players');
+    body.append(stats);
+
+    body.append(el('h3', 'mt', `Online now (${o.online.length})`));
+    if (!o.online.length) { body.append(el('p', 'muted', 'Nobody is online.')); return; }
     const t = el('table', 'list');
-    t.innerHTML = '<tr><th>Player</th><th>Joined</th><th>Status</th><th></th></tr>';
-    for (const u of users) {
+    t.innerHTML = '<tr><th>Player</th><th>Doing</th><th>Online for</th><th></th></tr>';
+    for (const u of o.online) {
       const tr = el('tr');
-      const who = el('td'); who.append(userLink(u.username)); if (u.role === 'admin') who.append(el('span', 'tag', 'ADMIN'));
-      const sup = u.supporter_until > Date.now();
-      const status = [sup ? `⭐ supporter until ${new Date(u.supporter_until).toLocaleDateString()}` : '', u.banned ? 'banned' : '', u.muted ? 'muted' : ''].filter(Boolean).join(', ') || 'ok';
-      const btns = el('td', 'btns');
-      const mk = (label, action, cls = 'ghost small') => { const b = el('button', cls, label); b.onclick = () => act(u.id, action); btns.append(b); };
-      mk(u.muted ? 'Unmute' : 'Mute', u.muted ? 'unmute' : 'mute');
-      mk(u.banned ? 'Unban' : 'Ban', u.banned ? 'unban' : 'ban', 'ghost small danger');
-      mk(u.role === 'admin' ? 'Remove admin' : 'Make admin', u.role === 'admin' ? 'unadmin' : 'admin');
-      const supBtn = (label, days, cls = 'ghost small') => { const b = el('button', cls, label); b.onclick = async () => { try { await api(`/api/admin/users/${u.id}`, { action: 'supporter', days }); toast(days ? `⭐ ${u.username}: +${days} days` : `${u.username} is no longer a supporter`, 'ok'); find(); } catch (e) { toast(e.message); } }; btns.append(b); };
-      supBtn('⭐ +1 month', 31, 'small supbtn'); supBtn('⭐ +1 year', 365, 'small supbtn');
-      if (sup) supBtn('Remove ⭐', 0);
-      tr.append(who, el('td', 'muted', new Date(u.created).toLocaleDateString()), el('td', '', status), btns);
+      const who = el('td');
+      who.append(u.accountId ? playerLink(u.accountId, u.name) : el('span', '', u.name));
+      const tag = ageTag(u.ageGroup); if (tag) who.append(tag);
+      if (u.timedOut) who.append(el('span', 'tag age-pending', 'TIMEOUT'));
+      const go = el('td'); if (u.gameId) go.append(link(`/g/${u.gameId}`, '👁 watch'));
+      tr.append(who, el('td', '', u.doing), el('td', 'muted', u.since ? timeAgo(u.since).replace(' ago', '') : ''), go);
       t.append(tr);
     }
-    res.replaceChildren(t);
+    body.append(t);
+  };
+  await draw();
+  timer = setInterval(() => draw().catch(() => {}), 5000);
+}
+
+async function adminPlayers(body) {
+  const bar = el('div', 'row');
+  const search = el('input'); search.placeholder = 'Search usernames…';
+  const sort = el('select'); [['new', 'Newest first'], ['seen', 'Last seen'], ['name', 'A–Z']].forEach(([v, l]) => sort.append(new Option(l, v)));
+  bar.append(search, sort);
+  const res = el('div');
+  body.append(bar, res);
+  async function find() {
+    const list = await api(`/api/admin/users?q=${encodeURIComponent(search.value)}&sort=${sort.value}`);
+    const t = el('table', 'list');
+    t.innerHTML = '<tr><th>Player</th><th>Joined</th><th>Last seen</th><th>Status</th></tr>';
+    for (const u of list) {
+      const tr = el('tr', 'click');
+      const who = el('td'); who.append(playerLink(u.id, u.username));
+      if (u.online) who.append(el('span', 'online-dot', ' ●'));
+      if (u.role === 'admin') who.append(el('span', 'tag', 'ADMIN'));
+      const tag = ageTag(u.ageGroup); if (tag) who.append(tag);
+      const st = [];
+      if (u.banned) st.push('⛔ removed'); if (u.timeout_until > Date.now()) st.push(`⏸ timeout until ${new Date(u.timeout_until).toLocaleString()}`);
+      if (u.muted) st.push('🔇 muted'); if (u.supporter_until > Date.now()) st.push('⭐ supporter');
+      tr.append(who, el('td', 'muted', new Date(u.created).toLocaleDateString()), el('td', 'muted', u.online ? 'online now' : fmtSince(u.last_seen)), el('td', '', st.join(' · ') || 'ok'));
+      tr.onclick = (e) => { if (!e.target.closest('a')) ctx.navigate(`/admin/players/${u.id}`); };
+      t.append(tr);
+    }
+    res.replaceChildren(list.length ? t : el('p', 'muted', 'No players found.'));
   }
   let deb; search.oninput = () => { clearTimeout(deb); deb = setTimeout(find, 250); };
-  find();
+  sort.onchange = find;
+  await find();
+}
 
-  // sponsors
-  wrap.append(el('h3', 'mt', 'Sponsors'));
-  wrap.append(el('p', 'muted small', 'Shown on the Support page. Add the people or businesses who sponsor prizes or the site.'));
+function activityTable(rows, showWho = true) {
+  const t = el('table', 'list activity');
+  t.innerHTML = `<tr><th>When</th>${showWho ? '<th>Player</th>' : ''}<th>What</th><th>Details</th><th>By</th></tr>`;
+  for (const a of rows) {
+    const tr = el('tr', a.type.startsWith('admin_') ? 'adminrow' : a.type === 'login_failed' ? 'warnrow' : '');
+    const when = el('td', 'muted'); when.textContent = timeAgo(a.ts); when.title = new Date(a.ts).toLocaleString();
+    const cells = [when];
+    if (showWho) { const w = el('td'); if (a.user_id && a.username) w.append(playerLink(a.user_id, a.username)); else w.append(el('span', 'muted', '—')); cells.push(w); }
+    const detail = el('td', 'muted');
+    const gm = String(a.detail || '').match(/game (\w{6,10})/);
+    detail.append(a.detail || '');
+    if (gm) { detail.append(' '); detail.append(link(`/g/${gm[1]}`, '▸ replay')); }
+    cells.push(el('td', '', ACT_LABEL[a.type] || a.type), detail, el('td', 'muted', a.actor && a.actor_id !== a.user_id ? a.actor : ''));
+    tr.append(...cells);
+    t.append(tr);
+  }
+  return rows.length ? t : el('p', 'muted', 'Nothing logged yet.');
+}
+
+async function adminActivity(body) {
+  const bar = el('div', 'row');
+  const who = el('input'); who.placeholder = 'Filter by player…';
+  const type = el('select');
+  [['', 'Everything'], ['login', 'Logins & failed logins'], ['signup', 'Sign-ups'], ['admin_', 'Admin actions'], ['game_', 'Games'], ['report', 'Reports'], ['reset', 'Password resets'], ['tournament_', 'Tournaments']]
+    .forEach(([v, l]) => type.append(new Option(l, v)));
+  bar.append(who, type);
+  const res = el('div');
+  body.append(bar, el('p', 'muted small', 'Kept for 180 days. Newest first.'), res);
+  async function load() { res.replaceChildren(activityTable(await api(`/api/admin/activity?type=${encodeURIComponent(type.value)}&user=${encodeURIComponent(who.value)}`))); }
+  let deb; who.oninput = () => { clearTimeout(deb); deb = setTimeout(load, 250); };
+  type.onchange = load;
+  await load();
+}
+
+async function adminPlayer(body, id) {
+  const d = await api(`/api/admin/users/${id}`);
+  const u = d.user;
+  const reload = () => adminPlayer(body, id);
+  body.replaceChildren();
+  body.append(link('/admin/players', '← All players', 'small'));
+  const head = el('div', 'phead');
+  head.append(avatarEl(u.avatar, 'xl'));
+  const info = el('div');
+  const h = el('h2', ''); h.append(link(`/@/${u.username}`, u.username));
+  if (u.online) h.append(el('span', 'online-dot', ' ● online'));
+  if (u.role === 'admin') h.append(el('span', 'tag', 'ADMIN'));
+  const tag = ageTag(u.ageGroup); if (tag) h.append(tag);
+  if (u.banned) h.append(el('span', 'tag danger', 'REMOVED'));
+  if (u.timeoutUntil) h.append(el('span', 'tag age-pending', 'TIMEOUT'));
+  if (u.muted) h.append(el('span', 'tag', 'MUTED'));
+  if (u.supporterUntil) h.append(el('span', 'tag supporter', '⭐ SUPPORTER'));
+  info.append(h);
+  const facts = el('div', 'facts');
+  const fact = (k, v) => { facts.append(el('span', 'muted', k), el('span', '', v)); };
+  fact('Joined', new Date(u.created).toLocaleString());
+  fact('Last login', u.lastLogin ? new Date(u.lastLogin).toLocaleString() : '—');
+  fact('Last seen', u.online ? 'online now' : u.lastSeen ? `${new Date(u.lastSeen).toLocaleString()} (${timeAgo(u.lastSeen)})` : '—');
+  fact('Age', u.age != null ? `${u.age}${u.ageGroup === 'pending' ? ' — waiting for parent consent' : u.ageGroup === 'junior' ? ` — junior (approved ${u.approvedAt ? new Date(u.approvedAt).toLocaleDateString() : ''})` : ''}` : 'not given yet');
+  fact(u.ageGroup === 'adult' ? 'Recovery email' : 'Parent email', u.email || '—');
+  if (u.currentGame) { const s = el('span'); s.append(link(`/g/${u.currentGame.id}`, `${u.currentGame.status} — watch ▸`)); facts.append(el('span', 'muted', 'Right now'), s); }
+  if (u.timeoutUntil) fact('Timeout until', `${new Date(u.timeoutUntil).toLocaleString()}${u.timeoutReason ? ` — ${u.timeoutReason}` : ''}`);
+  if (u.banned) fact('Removed because', u.banReason || '—');
+  if (u.supporterUntil) fact('Supporter until', new Date(u.supporterUntil).toLocaleDateString());
+  const rt = Object.entries(d.ratings).map(([m, r]) => `${MODE_INFO[m].name} ${r.rating}${r.games ? ` (${r.games} rated, ${pct(r.wins, r.games)} won)` : ' (no rated games)'}`).join(' · ');
+  fact('Ratings', rt);
+  info.append(facts);
+  head.append(info);
+  body.append(head);
+
+  // ---- actions ----
+  const self = ctx.getMe()?.id === u.id;
+  const acts = el('div', 'actionbox');
+  acts.append(el('h3', '', 'Actions'));
+  const reason = el('input'); reason.placeholder = 'Reason (shown to the player for timeouts and removals)'; reason.maxLength = 140;
+  const row1 = el('div', 'row');
+  const btn = (label, fn, cls = 'ghost small') => { const b = el('button', cls, label); b.onclick = fn; return b; };
+  const confirmBtn = (label, fn, cls) => { const b = btn(label, async () => { if (!b.dataset.armed) { b.dataset.armed = '1'; b.textContent = `Click again: ${label}`; setTimeout(() => { b.dataset.armed = ''; b.textContent = label; }, 4000); return; } await fn(); }, cls); return b; };
+  if (!self) {
+    row1.append(el('span', 'muted small', '⏸ Timeout:'));
+    for (const [label, mins] of [['15 min', 15], ['1 hour', 60], ['1 day', 1440], ['7 days', 10080]]) {
+      row1.append(btn(label, async () => { if (await adminAct(id, 'timeout', { minutes: mins, reason: reason.value })) reload(); }, 'small timeoutbtn'));
+    }
+    if (u.timeoutUntil) row1.append(btn('▶ End timeout now', async () => { if (await adminAct(id, 'untimeout')) reload(); }));
+  }
+  const row2 = el('div', 'row');
+  row2.append(btn(u.muted ? '🔊 Unmute' : '🔇 Mute chat', async () => { if (await adminAct(id, u.muted ? 'unmute' : 'mute', { reason: reason.value })) reload(); }));
+  if (u.ageGroup === 'pending') row2.append(btn('✓ Parent agreed — approve', async () => { if (await adminAct(id, 'approve')) reload(); }, 'primary small'));
+  row2.append(btn('🔑 Make reset link', async () => {
+    const r = await adminAct(id, 'resetLink'); if (!r) return;
+    const box = el('div', 'resetbox'); const inp = el('input'); inp.value = r.link; inp.readOnly = true;
+    const cp = btn('Copy', async () => { try { await navigator.clipboard.writeText(r.link); } catch { inp.select(); document.execCommand('copy'); } toast('Copied — send it to the player (one use, 24 h)', 'ok'); }, 'small');
+    box.append(inp, cp); acts.querySelector('.resetbox')?.remove(); acts.append(box);
+  }));
+  row2.append(btn('⭐ +1 month', async () => { if (await adminAct(id, 'supporter', { days: 31 })) reload(); }, 'small supbtn'));
+  row2.append(btn('⭐ +1 year', async () => { if (await adminAct(id, 'supporter', { days: 365 })) reload(); }, 'small supbtn'));
+  if (u.supporterUntil) row2.append(btn('Remove ⭐', async () => { if (await adminAct(id, 'supporter', { days: 0 })) reload(); }));
+  if (!self) row2.append(btn(u.role === 'admin' ? 'Remove admin' : 'Make admin', async () => { if (await adminAct(id, u.role === 'admin' ? 'unadmin' : 'admin')) reload(); }));
+  const row3 = el('div', 'row');
+  if (!self) {
+    if (u.banned) row3.append(btn('✅ Let back on the platform (unban)', async () => { if (await adminAct(id, 'unban')) reload(); }));
+    else row3.append(confirmBtn('⛔ Remove from platform (ban)', async () => { if (await adminAct(id, 'ban', { reason: reason.value })) reload(); }, 'small dangerbtn'));
+    if (u.role !== 'admin') row3.append(confirmBtn('🗑 Delete account', async () => { if (await adminAct(id, 'delete', { reason: reason.value })) ctx.navigate('/admin/players'); }, 'small dangerbtn'));
+  }
+  acts.append(reason, row1, row2, row3,
+    el('p', 'muted small', 'Timeout: can log in and watch, but not play, chat or join tournaments until it ends (if they are mid-game, a bot takes their seat). Ban: signed out and blocked from logging in; you can undo it. Delete: removes the account for good.'));
+  body.append(acts);
+
+  // ---- game log ----
+  body.append(el('h3', 'mt', `Game log (${d.games.length}${d.games.length === 60 ? '+' : ''})`));
+  if (!d.games.length) body.append(el('p', 'muted', 'No saved games yet.'));
+  else {
+    const t = el('table', 'list');
+    t.innerHTML = '<tr><th>When</th><th>Game</th><th>Players</th><th>Score</th><th>Result</th><th>Rating</th><th></th></tr>';
+    for (const g of d.games) {
+      const tr = el('tr');
+      const go = el('td'); go.append(link(`/g/${g.id}`, 'Replay ▸'));
+      tr.append(el('td', 'muted', new Date(g.finished).toLocaleString()), el('td', '', `${MODE_INFO[g.mode].name}${g.rated ? ' · rated' : ''}${g.tournament ? ' · 🏆' : ''}`),
+        el('td', 'small', g.teams.map((tm) => tm.map((s) => g.players[s]).join(' & ')).join(g.mode === 'partner' ? ' vs ' : ', ')),
+        el('td', '', `${g.scores.join('–')} (${g.hands} hands)`), el('td', g.won ? 'win' : 'loss', g.won ? 'Won' : 'Lost'),
+        el('td', g.diff == null ? 'muted' : g.diff >= 0 ? 'win' : 'loss', g.diff == null ? '—' : `${g.diff >= 0 ? '+' : ''}${g.diff}`), go);
+      t.append(tr);
+    }
+    body.append(t);
+  }
+
+  // ---- reports & activity ----
+  if (d.reports.length) {
+    body.append(el('h3', 'mt', `Reports about this player (${d.reports.length})`));
+    const t = el('table', 'list');
+    for (const r of d.reports) {
+      const tr = el('tr'); const msg = el('td'); msg.append(el('q', '', r.message), ' ', link(`/g/${r.game_id}`, 'game'));
+      tr.append(el('td', 'muted', timeAgo(r.created)), msg, el('td', 'muted', `by ${r.reporter || '?'}`), el('td', 'muted', r.resolved ? 'dismissed' : 'open'));
+      t.append(tr);
+    }
+    body.append(t);
+  }
+  body.append(el('h3', 'mt', 'Activity'));
+  body.append(activityTable(d.activity.map((a) => ({ ...a, username: u.username })), false));
+}
+
+async function adminModeration(body) {
+  body.append(el('h3', '', 'Junior accounts waiting for a parent’s OK'));
+  const pend = await api('/api/admin/pending');
+  if (!pend.length) body.append(el('p', 'muted', 'None waiting.'));
+  else {
+    body.append(el('p', 'muted small', 'Approve only after a parent or guardian has agreed — for example a signed consent slip collected by the school or club, or a message from the parent.'));
+    const t = el('table', 'list');
+    t.innerHTML = '<tr><th>Player</th><th>Age</th><th>Signed up</th><th>Parent email</th><th></th></tr>';
+    for (const p of pend) {
+      const tr = el('tr'); const btns = el('td', 'btns');
+      const ok = el('button', 'primary small', '✓ Parent agreed — approve'); ok.onclick = async () => { if (await adminAct(p.id, 'approve')) admin('moderation'); };
+      btns.append(ok);
+      const who = el('td'); who.append(playerLink(p.id, p.username));
+      tr.append(who, el('td', '', String(p.age)), el('td', 'muted', timeAgo(p.created)), el('td', 'muted', p.hasEmail ? 'yes' : '—'), btns);
+      t.append(tr);
+    }
+    body.append(t);
+  }
+  body.append(el('h3', 'mt', 'Reported chat messages'));
+  const reports = await api('/api/admin/reports');
+  if (!reports.length) { body.append(el('p', 'muted', 'No open reports. 🎉')); return; }
+  const t = el('table', 'list');
+  t.innerHTML = '<tr><th>When</th><th>Player</th><th>Message</th><th>Reported by</th><th></th></tr>';
+  for (const r of reports) {
+    const tr = el('tr');
+    const who = el('td'); who.append(playerLink(r.reported_id, r.reported || '?')); if (r.muted) who.append(el('span', 'tag', 'muted'));
+    const btns = el('td', 'btns');
+    const mk = (label, fn, cls = 'ghost small') => { const b = el('button', cls, label); b.onclick = fn; btns.append(b); };
+    mk(r.muted ? 'Unmute' : 'Mute', async () => { if (await adminAct(r.reported_id, r.muted ? 'unmute' : 'mute')) admin('moderation'); });
+    mk('⏸ 1-day timeout', async () => { if (await adminAct(r.reported_id, 'timeout', { minutes: 1440, reason: 'chat report' })) admin('moderation'); });
+    mk('Open player', () => ctx.navigate(`/admin/players/${r.reported_id}`));
+    mk('Dismiss', async () => { await api(`/api/admin/reports/${r.id}/resolve`, {}); admin('moderation'); });
+    const g = el('td'); g.append(el('q', '', r.message), ' ', link(`/g/${r.game_id}`, 'game'));
+    tr.append(el('td', 'muted', timeAgo(r.created)), who, g, el('td', '', r.reporter || '?'), btns);
+    t.append(tr);
+  }
+  body.append(t);
+}
+
+async function adminSponsors(body) {
+  body.append(el('p', 'muted small', 'Shown on the Support page. Add the people or businesses who sponsor prizes or the site.'));
   const sf = el('form', 'grid-form');
   sf.innerHTML = `<label>Name <input name="name" maxlength="80" required></label>
     <label>Website (optional) <input name="url" maxlength="200" placeholder="example.com"></label>
@@ -413,11 +723,11 @@ export async function admin() {
     <button class="primary">Add sponsor</button>`;
   const slist = el('div');
   sf.onsubmit = async (e) => { e.preventDefault(); try { await api('/api/admin/sponsors', Object.fromEntries(new FormData(sf))); sf.reset(); loadSponsors(); } catch (err) { toast(err.message); } };
-  wrap.append(sf, slist);
+  body.append(sf, slist);
   async function loadSponsors() {
     const { sponsors } = await api('/api/support');
-    const t = el('table', 'list');
     if (!sponsors.length) { slist.replaceChildren(el('p', 'muted', 'No sponsors yet.')); return; }
+    const t = el('table', 'list');
     for (const sp of sponsors) {
       const tr = el('tr');
       const del = el('button', 'ghost small danger', 'Remove');
@@ -428,7 +738,7 @@ export async function admin() {
     }
     slist.replaceChildren(t);
   }
-  loadSponsors();
+  await loadSponsors();
 }
 
 // ---------------- support ----------------
@@ -447,11 +757,15 @@ export async function support() {
   ['⭐ Supporter badge next to your name at every table', '🏆 Entry to supporter-only tournaments while your support lasts', '💬 Our thanks on the supporters wall below'].forEach((t) => perks.append(el('li', '', t)));
   wrap.append(el('h3', '', 'Supporter perks'), perks);
 
+  if (me && me.ageGroup !== 'adult') {
+    wrap.append(el('p', 'pendingnote', 'Junior accounts can’t make payments. If you’d like to support us, ask a parent — they can mention your username so your ⭐ gets switched on.'));
+  }
   const cards = el('div', 'paycards');
   const card = (title, text, href, label, cls) => {
     const c = el('div', `paycard ${cls}`);
     c.append(el('h3', '', title), el('p', 'muted', text));
-    if (href) { const a = el('a', 'btn primary big', label); a.href = href; a.target = '_blank'; a.rel = 'noopener'; c.append(a); }
+    if (href && me && me.ageGroup !== 'adult') { c.append(el('p', 'muted small', 'For parents and adult players.')); }
+    else if (href) { const a = el('a', 'btn primary big', label); a.href = href; a.target = '_blank'; a.rel = 'noopener'; c.append(a); }
     else c.append(el('p', 'muted small', 'Coming soon.'));
     return c;
   };

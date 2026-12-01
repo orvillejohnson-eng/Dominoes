@@ -12,7 +12,7 @@ const PORT = 3900 + Math.floor(Math.random() * 90);
 const BASE = `http://localhost:${PORT}`;
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dom-e2e-'));
 const srv = spawn(process.execPath, ['server/server.js'], {
-  env: { ...process.env, PORT, DATA_DIR: dataDir, GAME_SPEED: '40', SIGNUP_CODE: 'school123', ADMIN_USERS: 'teacher' },
+  env: { ...process.env, PORT, DATA_DIR: dataDir, GAME_SPEED: '40', SIGNUP_CODE: 'school123', ADMIN_USERS: 'teacher', MAIL_OUTBOX: path.join(dataDir, 'outbox.jsonl'), PUBLIC_URL: 'https://dominoes.example' },
   stdio: ['ignore', 'pipe', 'inherit'],
 });
 await new Promise((r) => srv.stdout.once('data', r));
@@ -63,15 +63,18 @@ function player(name, cookie) {
 }
 
 // ---------- accounts ----------
-let r = await http('/api/signup', { username: 'alice', password: 'secret1' });
+const ADULT = { birthYear: 1990, birthMonth: 5 };
+let r = await http('/api/signup', { username: 'alice', password: 'secret1', ...ADULT });
 assert.equal(r.status, 400); assert.match(r.data.error, /community code/);
+r = await http('/api/signup', { username: 'alice', password: 'secret1', code: 'school123' });
+assert.match(r.data.error, /birth month and year/);
 const names = ['teacher', 'alice', 'bob', 'carol'];
 const cookies = {};
 for (const n of names) {
-  r = await http('/api/signup', { username: n, password: 'secret1', code: 'school123' });
+  r = await http('/api/signup', { username: n, password: 'secret1', code: 'school123', ...ADULT, email: n === 'alice' ? 'Alice@Example.com' : '' });
   assert.equal(r.status, 200, r.data.error); cookies[n] = r.cookie;
 }
-r = await http('/api/signup', { username: 'ALICE', password: 'secret1', code: 'school123' });
+r = await http('/api/signup', { username: 'ALICE', password: 'secret1', code: 'school123', ...ADULT });
 assert.match(r.data.error, /taken/);
 r = await http('/api/login', { username: 'alice', password: 'wrong!!' });
 assert.equal(r.status, 400);
@@ -208,7 +211,7 @@ const tid = r.data.id;
 for (const n of names) { const j = await http(`/api/tournaments/${tid}/join`, {}, cookies[n]); assert.equal(j.status, 200); }
 const tg = await until(() => P.carol.last?.tournamentId === tid && P.carol.last, 5000, 'arena pairing');
 assert.equal(tg.options.rated, true);
-await until(() => P.carol.last?.gameId === tg.gameId && P.carol.last.status === 'finished', 60000, 'arena game finish');
+await until(() => P.carol.states.some((m) => m.gameId === tg.gameId && m.status === 'finished'), 60000, 'arena game finish');
 await sleep(200);
 r = await http(`/api/tournaments/${tid}`);
 const pts = r.data.standings.map((s) => s.points).sort((a, b) => b - a);
@@ -242,11 +245,124 @@ await http(`/api/admin/users/${bobId}`, { action: 'supporter', days: 0 }, cookie
 assert.equal((await http('/api/users/bob')).data.supporter, false);
 step('supporters: admin-granted ⭐ with expiry, supporter-only tournaments gated (and prize-free), sponsors listed');
 
+// ---------- ages: juniors need a parent's OK and get safer defaults ----------
+const yr = new Date().getFullYear();
+r = await http('/api/signup', { username: 'tiny', password: 'secret1', code: 'school123', birthYear: yr - 10, birthMonth: 1 });
+assert.match(r.data.error, /12 or older/);
+r = await http('/api/signup', { username: 'kiddo', password: 'secret1', code: 'school123', birthYear: yr - 13, birthMonth: 1, email: 'mum@example.com' });
+assert.equal(r.status, 200); const kidCookie = r.cookie;
+r = await http('/api/me', null, kidCookie);
+assert.equal(r.data.user.ageGroup, 'pending');
+r = await http('/api/tournaments', { name: 'Kids Cup', mode: 'cutthroat', startsInMinutes: 60, minutes: 30, turnSeconds: 20 }, cookies.teacher);
+const kidT = r.data.id;
+r = await http(`/api/tournaments/${kidT}/join`, {}, kidCookie);
+assert.equal(r.status, 403); assert.match(r.data.error, /parent/);
+const kid = player('kiddo', kidCookie); await kid.connect();
+kid.send({ type: 'profile', avatar: { img: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' } });
+await until(() => kid.errors.some((e) => /Photos are for adult/.test(e)), 3000, 'photo refused');
+// a mixed table: the adult can't type either while a junior is seated
+for (const n of names) await http(`/api/tournaments/${tid}/withdraw`, {}, cookies[n]); // leave the arena from earlier
+await sleep(300);
+if (P.alice.last?.status === 'playing') P.alice.send({ type: 'resign', gameId: P.alice.last.gameId });
+await sleep(300);
+P.alice.autoplay = false;
+P.alice.send({ type: 'createTable', mode: 'cutthroat', turnSeconds: 60, target: 3, rated: true, visibility: 'open' });
+const mixed = await until(() => P.alice.last?.status === 'waiting' && P.alice.last.gameId !== table.gameId && P.alice.last, 3000, 'mixed table');
+kid.send({ type: 'sit', gameId: mixed.gameId, seat: 1 });
+await until(() => P.alice.last?.players?.[1]?.name === 'kiddo', 3000, 'kid seated');
+P.alice.send({ type: 'addBots', gameId: mixed.gameId });
+await until(() => P.alice.last?.players.every(Boolean), 3000, 'bots');
+P.alice.send({ type: 'startTable', gameId: mixed.gameId });
+const ms = await until(() => P.alice.last?.gameId === mixed.gameId && P.alice.last.status === 'playing' && P.alice.last, 3000, 'mixed start');
+assert.deepEqual(ms.chat, { allowed: false, reason: 'table' });
+P.alice.send({ type: 'chat', gameId: mixed.gameId, text: 'hello' });
+await until(() => P.alice.errors.some((e) => /Chat is off at tables/.test(e)), 3000, 'adult chat blocked at junior table');
+kid.send({ type: 'chat', gameId: mixed.gameId, text: 'hi' });
+await until(() => kid.errors.some((e) => /Junior accounts use the quick shouts/.test(e)), 3000, 'junior chat blocked');
+P.alice.send({ type: 'resign', gameId: mixed.gameId }); kid.send({ type: 'resign', gameId: mixed.gameId });
+P.alice.autoplay = true;
+r = await http('/api/admin/pending', null, cookies.teacher);
+assert.deepEqual(r.data.map((x) => x.username), ['kiddo']);
+await http(`/api/admin/users/${r.data[0].id}`, { action: 'approve' }, cookies.teacher);
+r = await http('/api/me', null, kidCookie);
+assert.equal(r.data.user.ageGroup, 'junior');
+r = await http(`/api/tournaments/${kidT}/join`, {}, kidCookie);
+assert.equal(r.status, 200);
+step('ages: under-12 refused, under-18 pending until admin approves, no photos or typing for juniors, chat off at mixed tables');
+
+// ---------- password resets ----------
+const outbox = path.join(dataDir, 'outbox.jsonl');
+const mails = () => (fs.existsSync(outbox) ? fs.readFileSync(outbox, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : []);
+r = await http('/api/forgot', { who: 'nobody-here' });
+assert.equal(r.status, 200);
+r = await http('/api/forgot', { who: 'bob' }); // bob has no email: same answer, no mail
+assert.equal(r.status, 200);
+r = await http('/api/forgot', { who: 'alice@example.com' });
+await until(() => mails().length === 1, 3000, 'reset email');
+const mail = mails()[0];
+assert.equal(mail.to, 'alice@example.com');
+const token = mail.text.match(/https:\/\/dominoes\.example\/reset\?token=([\w-]+)/)[1];
+r = await http('/api/reset', { token, password: 'brandnew1' });
+assert.equal(r.status, 200); assert.ok(r.cookie);
+r = await http('/api/reset', { token, password: 'again123' });
+assert.match(r.data.error, /expired or was already used/);
+assert.equal((await http('/api/login', { username: 'alice', password: 'secret1' })).status, 400);
+r = await http('/api/login', { username: 'alice', password: 'brandnew1' });
+assert.equal(r.status, 200); cookies.alice = r.cookie;
+// admin reset link for a player without email
+const bobRow = (await http('/api/admin/users?q=bob', null, cookies.teacher)).data[0];
+r = await http(`/api/admin/users/${bobRow.id}`, { action: 'resetLink' }, cookies.teacher);
+const bobToken = new URL(r.data.link).searchParams.get('token');
+assert.equal((await http('/api/reset', { token: bobToken, password: 'bobnew11' })).status, 200);
+// change password while signed in
+r = await http('/api/account/password', { current: 'brandnew1', next: 'alice999' }, cookies.alice);
+assert.equal(r.status, 200);
+assert.equal((await http('/api/login', { username: 'alice', password: 'alice999' })).status, 200);
+step('password resets: emailed one-time link (no account enumeration), admin reset link, change password');
+
+// ---------- account deletion ----------
+r = await http('/api/account/delete', { password: 'secret1' }, kidCookie);
+assert.equal(r.status, 200);
+assert.equal((await http('/api/users/kiddo')).status, 404);
+step('account deletion removes the account');
+
+// ---------- admin dashboard: overview, player details, logs, timeouts ----------
+r = await http('/api/admin/overview', null, cookies.bob);
+assert.equal(r.status, 403);
+r = await http('/api/admin/overview', null, cookies.teacher);
+assert.ok(r.data.online.some((o) => o.name === 'alice' && o.accountId));
+assert.ok(r.data.counts.accounts >= 4 && r.data.counts.gamesToday >= 2);
+const aliceId2 = (await http('/api/admin/users?q=alice&sort=seen', null, cookies.teacher)).data[0].id;
+r = await http(`/api/admin/users/${aliceId2}`, null, cookies.teacher);
+assert.equal(r.data.user.email, 'alice@example.com');
+assert.ok(r.data.games.length >= 2, 'game log');
+const types = new Set(r.data.activity.map((a) => a.type));
+for (const t of ['signup', 'login', 'login_failed', 'password_reset', 'password_changed', 'game_won', 'game_lost'].filter((t) => t !== 'game_won' || types.has('game_won'))) {
+  if (t === 'game_lost' && !types.has('game_lost') && types.has('game_won')) continue;
+  assert.ok(types.has(t), `activity has ${t}`);
+}
+// timeout: can't seek, chat or join tournaments; ends early on request
+r = await http(`/api/admin/users/${aliceId2}`, { action: 'timeout', minutes: 60, reason: 'bad language' }, cookies.teacher);
+assert.equal(r.status, 200);
+P.alice.send({ type: 'seek', mode: 'cutthroat' });
+await until(() => P.alice.errors.some((e) => /timeout until .*bad language/.test(e)), 3000, 'timeout blocks seeking');
+r = await http(`/api/tournaments/${kidT}/join`, {}, cookies.alice);
+assert.equal(r.status, 403);
+r = await http('/api/admin/overview', null, cookies.teacher);
+assert.equal(r.data.counts.timedOut, 1);
+await http(`/api/admin/users/${aliceId2}`, { action: 'untimeout' }, cookies.teacher);
+r = await http(`/api/tournaments/${kidT}/join`, {}, cookies.alice);
+assert.equal(r.status, 200);
+r = await http('/api/admin/activity?type=admin_', null, cookies.teacher);
+assert.ok(r.data.some((a) => a.type === 'admin_timeout' && a.actor === 'teacher' && /bad language/.test(a.detail)));
+assert.ok(r.data.some((a) => a.type === 'admin_untimeout'));
+step('admin dashboard: online list, counts, player details with game + activity log, timeouts enforced and logged');
+
 // ---------- ban ----------
 const carolId = (await http('/api/admin/users?q=carol', null, cookies.teacher)).data[0].id;
-await http(`/api/admin/users/${carolId}`, { action: 'ban' }, cookies.teacher);
+await http(`/api/admin/users/${carolId}`, { action: 'ban', reason: 'cheating' }, cookies.teacher);
 r = await http('/api/login', { username: 'carol', password: 'secret1' });
-assert.match(r.data.error, /banned/);
+assert.match(r.data.error, /removed from the platform: cheating/);
 r = await http('/api/me', null, cookies.carol);
 assert.equal(r.data.user, null);
 step('ban: sessions revoked and login refused');

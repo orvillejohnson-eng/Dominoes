@@ -400,3 +400,32 @@ button.supbtn { background: #8a6d00; }
 @media (max-width: 900px) { .paycards { grid-template-columns: 1fr; } }
 a.btn.primary { color: #fff; }
 .paycard.patreon a.btn { background: #ff424d; } .paycard.paypal a.btn { background: #0070ba; }
+
+/* ---------- accounts, ages, privacy ---------- */
+.birthrow { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+.birthrow select { width: 100%; background: #1f1d1a; color: var(--bright); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font-size: 15px; }
+.pendingnote { background: #4a3b00; color: #ffe9a6; padding: 8px 10px; border-radius: 6px; margin-top: 6px; }
+.tag.age-junior { background: #00695c; } .tag.age-pending { background: #b26a00; } .tag.age-unknown { background: #555; }
+.settings h4 { margin: 14px 0 4px; color: var(--bright); }
+.formmsg { grid-column: 1 / -1; margin: 0; min-height: 1em; }
+.grid-form.narrow { max-width: 420px; grid-template-columns: 1fr; }
+.resetbox { display: flex; gap: 8px; align-items: center; } .resetbox input { margin: 0; }
+.sitefoot { text-align: center; padding: 18px; color: #77746f; font-size: 13px; }
+.sitefoot a { color: #8a8784; }
+#table ~ .sitefoot { display: none; }
+
+/* ---------- admin dashboard ---------- */
+.admintabs a.tabbtn { padding: 8px 14px; background: #1f1d1a; border-radius: 6px; color: var(--text); text-decoration: none; font-size: 14px; }
+.admintabs a.tabbtn.on { background: #3d3a36; color: var(--bright); box-shadow: inset 0 -2px 0 var(--accent); }
+.statgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin: 8px 0 6px; }
+.stat { background: #1f1d1a; border-radius: 8px; padding: 12px; color: inherit; text-decoration: none; }
+a.stat:hover { background: #2a2723; }
+.stat.warn { box-shadow: inset 0 0 0 2px #b26a00; }
+.statn { font-size: 28px; font-weight: 800; color: var(--bright); }
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; font-size: 14px; }
+.actionbox { background: #1f1d1a; border-radius: 10px; padding: 14px; margin: 14px 0; display: flex; flex-direction: column; gap: 8px; }
+.actionbox .row { margin: 0; align-items: center; }
+button.timeoutbtn { background: #7a5b00; } button.dangerbtn { background: #7f1d1d; color: #fff; }
+table.activity td { font-size: 13px; }
+tr.adminrow td { background: #1d2430; } tr.warnrow td { background: #2e1d1d; }
+#page .row input { margin: 0; } #page .row select { background: #1f1d1a; color: var(--bright); border: 1px solid var(--line); border-radius: 6px; padding: 8px; }

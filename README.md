@@ -85,6 +85,22 @@ Everyone starts at **1500**, with a separate rating for each mode. A game is **r
 - Add sponsors under **Admin → Sponsors**. When creating a tournament you can name a sponsor and a prize.
 - **Prizes are allowed only on free tournaments.** Supporter-only tournaments can't carry a prize, because paid entry plus a prize is what PayPal and many laws treat as gambling. This isn't legal advice; check local rules before offering valuable prizes.
 
+## Ages, privacy and passwords
+
+- **Sign-up asks for birth month and year** (never shown to others). Under 12: no account, but they can play as guests. Under 18: a **junior** account that stays *waiting for a parent* until an admin approves it (**Admin → Moderation**), after a parent or guardian has agreed.
+- **Juniors, guests and accounts without a birth date** use emoji avatars (no photos) and quick shouts (no typing). **Chat is off at any table with a junior or a guest.** Juniors don't see payment buttons.
+- **Privacy page** at `/privacy`. Set `OPERATOR_NAME` and `CONTACT_EMAIL` in `.env`. Players can change their password and email, or delete their account, under **Account settings** on their profile.
+- **Forgot password:** players with a recovery email (a parent's, for juniors) get a one-time link valid for 1 hour, once SMTP is set up in `.env`. An admin can always make a 24-hour reset link from the player's admin page.
+
+## Admin dashboard (`/admin`)
+
+- **Overview:** who's online and what they're doing, numbers (accounts, new or active this week, games), and items needing attention.
+- **Players:** search and sort by newest, last seen or name. Each player page shows their details, ratings, **game log** (with replays), reports and **activity**, plus actions:
+  - **Timeout:** 15 min, 1 h, 1 day or 7 days, with a reason. They can watch but not play, chat or join tournaments; a bot takes over any game they're in.
+  - **Mute**, **approve a junior**, **make a reset link**, **supporter ⭐**, **make or remove admin**.
+  - **Remove from platform (ban,** with a reason; it can be undone**)** or **Delete account** (permanent; their name becomes "deleted player" in old games).
+- **Activity log:** sign-ups, logins, failed logins, password resets, games, tournaments, reports and every admin action, kept for 180 days.
+
 ## Rules as implemented
 
 ### Both modes
