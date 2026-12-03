@@ -135,6 +135,36 @@ db.exec(`CREATE TABLE IF NOT EXISTS sponsors (
   created INTEGER NOT NULL
 )`);
 
+// Custom badges admins create and hand out (the ⭐ supporter badge is separate and time-limited).
+db.exec(`CREATE TABLE IF NOT EXISTS badges (
+  id INTEGER PRIMARY KEY,
+  emoji TEXT NOT NULL,
+  name TEXT NOT NULL,
+  color TEXT NOT NULL DEFAULT '#3d3a36',
+  created INTEGER NOT NULL
+)`);
+db.exec(`CREATE TABLE IF NOT EXISTS user_badges (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  badge_id INTEGER NOT NULL REFERENCES badges(id) ON DELETE CASCADE,
+  given_at INTEGER NOT NULL,
+  given_by INTEGER,
+  PRIMARY KEY (user_id, badge_id)
+)`);
+if (!db.prepare('SELECT 1 FROM badges LIMIT 1').get()) {
+  const ins = db.prepare('INSERT INTO badges (emoji, name, color, created) VALUES (?, ?, ?, ?)');
+  for (const [e, n, c] of [['🏆', 'Champion', '#8a6d00'], ['🌟', 'Founding member', '#6a4bc4'], ['🎓', 'Teacher', '#1565c0'], ['🛡', 'Moderator', '#2e7d32'], ['🎯', 'Club captain', '#ad1457']]) ins.run(e, n, c, Date.now());
+}
+
+// Friends: one row per pair (a < b). status 'pending' (requested_by asked) or 'accepted'.
+db.exec(`CREATE TABLE IF NOT EXISTS friends (
+  a INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  b INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status TEXT NOT NULL,
+  requested_by INTEGER NOT NULL,
+  created INTEGER NOT NULL,
+  PRIMARY KEY (a, b)
+)`);
+
 // Tiny helper so call sites read like: q.get('SELECT ...', a, b)
 const cache = new Map();
 const prep = (sql) => { let s = cache.get(sql); if (!s) { s = db.prepare(sql); cache.set(sql, s); } return s; };

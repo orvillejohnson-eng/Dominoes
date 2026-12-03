@@ -45,7 +45,7 @@ Copy `.env.example` to `.env`:
    ```
    This installs Node 22, Nginx (with WebSocket forwarding), PM2 (restarts after crashes and reboots), a free Let's Encrypt HTTPS certificate if you gave a domain, and a **nightly database backup** (kept for 14 days in `data/backups/`). It also creates `.env` with a random community code and prints the code.
 4. **Open the site and sign up first.** That account becomes the admin.
-5. To ship changes later, run `bash deploy/update.sh`. To change settings, edit `.env`, then run `pm2 restart deploy/ecosystem.config.cjs --update-env`.
+5. To ship changes later, run `bash deploy/update.sh`. It warns you if games are being played, **backs up the database first** (to `data/backups/before-update-*.db`), then downloads, installs and restarts. Members, ratings and games are never touched by an update. To change settings, edit `.env`, then run `pm2 restart deploy/ecosystem.config.cjs --update-env`.
 
 Restarting the server ends games in progress. Finished games, accounts, ratings and tournaments are all kept in the database.
 
@@ -84,6 +84,19 @@ Everyone starts at **1500**, with a separate rating for each mode. A game is **r
 - When someone pays (with their username in the note), go to **Admin → Players** and click **⭐ +1 month** or **⭐ +1 year**. That adds to any time they already have. **Remove ⭐** ends it. Supporters get a ⭐ next to their name everywhere, and can join **supporter-only tournaments**.
 - Add sponsors under **Admin → Sponsors**. When creating a tournament you can name a sponsor and a prize.
 - **Prizes are allowed only on free tournaments.** Supporter-only tournaments can't carry a prize, because paid entry plus a prize is what PayPal and many laws treat as gambling. This isn't legal advice; check local rules before offering valuable prizes.
+
+## Friends, invites and watching
+
+- **Friends** (top menu): search players by username, send, accept or decline friend requests, see which friends are online and what they're doing, and remove friends. For safety, adults and juniors can't find, friend or invite each other (admins excepted).
+- **Invites:** on the Friends page, or in a table's waiting room, click **Invite**. If you're not at a table yet, a private one is made for you. Your friend gets a pop-up with **Join** or **No thanks**, valid for 90 seconds.
+- **📺 Watch:** every public live game as a small live board, plus running and upcoming tournaments with time left and the top 3. Private tables aren't shown.
+- While you're seated at a table you can browse other pages; a **↩ Back to your table** button takes you back, and you're pulled to the table automatically when the game starts.
+
+## Members and badges (Admin → Members)
+
+- Everyone who has signed up, with join date and time, last seen, games played, age group, status and badges. There are filters (online, new this month, juniors, waiting for a parent, supporters, with badges, in timeout, removed), search, sorting and **Download CSV**. The CSV has no emails or birth dates.
+- **Badges:** **Manage badges** to create your own (emoji, name, colour); five starter badges are included. Give one with the **+ badge** menu in a member's row and remove it with ✕. Badges show next to names at the table, on profiles and on the leaderboard.
+- **Quick actions per row:** ⭐ supporter, a 1-day timeout, approve a junior, remove (ban), unban, delete, or **Open** for full details and more options.
 
 ## Ages, privacy and passwords
 

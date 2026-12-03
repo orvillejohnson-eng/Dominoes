@@ -11,8 +11,10 @@
     <a href="/" class="brand" data-nav>◧ CutThroat<span>.dom</span></a>
     <nav class="mainnav">
       <a href="/" data-nav>Play</a>
+      <a href="/watch" data-nav>📺 Watch</a>
       <a href="/tournaments" data-nav>Tournaments</a>
       <a href="/leaderboard" data-nav>Leaderboard</a>
+      <a href="/friends" data-nav id="navFriends">Friends <span id="friendCount" class="navcount hidden"></span></a>
       <a href="/support" data-nav class="supportlink">⭐ Support</a>
       <a href="/admin" data-nav id="navAdmin" class="hidden">Admin</a>
     </nav>
@@ -82,6 +84,7 @@
       </div>
       <div id="wSeats" class="wseats"></div>
       <p id="wNote" class="muted small"></p>
+      <div id="wInvite" class="invitebox hidden"></div>
       <div class="row" id="wHost"></div>
       <button id="wLeave" class="ghost">Leave table</button>
     </section>
@@ -197,6 +200,7 @@
   </dialog>
 
   <footer class="sitefoot"><a href="/privacy" data-nav>Privacy</a> · <a href="/support" data-nav>Support</a></footer>
+  <div id="invites" class="invitestack"></div>
   <div id="toast" class="toast hidden"></div>
   <script type="module" src="/app.js"></script>
 </body>

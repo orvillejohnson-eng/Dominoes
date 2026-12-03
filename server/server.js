@@ -47,6 +47,16 @@ const CONTACT_EMAIL = process.env.CONTACT_EMAIL || '';
 const OPERATOR_NAME = process.env.OPERATOR_NAME || 'TKC Innovate';
 const PATREON_URL = process.env.PATREON_URL || '';
 const PAYPAL_URL = process.env.PAYPAL_URL || '';
+// badges: [{ id, emoji, name, color }] for one user, or a map for many
+const badgesOf = (userId) => (userId ? q.all('SELECT b.id, b.emoji, b.name, b.color FROM user_badges ub JOIN badges b ON b.id = ub.badge_id WHERE ub.user_id = ? ORDER BY b.id', userId) : []);
+function badgesFor(ids) {
+  const map = new Map(ids.map((id) => [id, []]));
+  if (!ids.length) return map;
+  for (const r of q.all(`SELECT ub.user_id, b.id, b.emoji, b.name, b.color FROM user_badges ub JOIN badges b ON b.id = ub.badge_id WHERE ub.user_id IN (${ids.map(() => '?').join(',')}) ORDER BY b.id`, ...ids)) {
+    map.get(r.user_id)?.push({ id: r.id, emoji: r.emoji, name: r.name, color: r.color });
+  }
+  return map;
+}
 const isSupporter = (row) => !!row && Number(row.supporter_until || 0) > Date.now();
 const shortId = (n = 6) => crypto.randomBytes(n).toString('base64url').replace(/[-_]/g, 'x').slice(0, n + 2);
 const modeOf = (m) => (MODES.includes(m) ? m : 'cutthroat');
@@ -111,7 +121,7 @@ function botSeat(taken = []) {
   return { key: `bot:${shortId()}`, name, emoji, bot: true };
 }
 function seatFor(u, mode) {
-  const s = { key: u.key, accountId: u.accountId, name: u.name, guest: !u.accountId, bot: false, supporter: !!u.supporter, adult: fullAccess(u), ratedOk: canPlayRated(u) };
+  const s = { key: u.key, accountId: u.accountId, name: u.name, guest: !u.accountId, bot: false, supporter: !!u.supporter, adult: fullAccess(u), ratedOk: canPlayRated(u), badges: u.badges || [] };
   if (u.accountId) s.rating = Math.round(getRating(u.accountId, mode).rating);
   return s;
 }
@@ -187,6 +197,7 @@ class Game {
     const u = users.get(s.key);
     return {
       name: s.name, bot: !!s.bot, guest: !!s.guest, takenOver: !!s.takenOver, rating: s.rating ?? null, supporter: !!s.supporter,
+      badges: (s.badges || []).map((b) => ({ emoji: b.emoji, name: b.name })),
       avatar: s.bot ? { emoji: s.emoji } : publicAvatar(u) || { emoji: '🙂' },
       away: !s.bot && !online(s.key),
     };
@@ -529,7 +540,7 @@ function attachUser(ws, req, msg) {
   if (account) {
     const key = `a:${account.id}`;
     u = users.get(key) || { key, sockets: new Set(), gameId: null };
-    Object.assign(u, { accountId: account.id, name: account.username, role: account.role, muted: !!account.muted, avatar: accountAvatar(account), supporter: isSupporter(account), ageGroup: auth.ageGroup(account),
+    Object.assign(u, { accountId: account.id, name: account.username, role: account.role, muted: !!account.muted, avatar: accountAvatar(account), supporter: isSupporter(account), ageGroup: auth.ageGroup(account), badges: badgesOf(account.id),
       timeoutUntil: account.timeout_until || 0, timeoutReason: account.timeout_reason || '' });
     q.run('UPDATE users SET last_seen = ? WHERE id = ?', Date.now(), account.id);
   } else {
@@ -560,7 +571,7 @@ function handle(ws, req, msg) {
   if (!u) return send(ws, { type: 'error', message: 'Say hello first' });
   const err = (message) => send(ws, { type: 'error', message });
   const game = () => games.get(msg.gameId);
-  if (timedOut(u) && ['seek', 'playBots', 'createTable', 'sit', 'startTable', 'chat', 'shout', 'move', 'pick', 'wash', 'shuffleDone'].includes(msg.type)) return err(timeoutMsg(u));
+  if (timedOut(u) && ['seek', 'playBots', 'createTable', 'sit', 'startTable', 'chat', 'shout', 'move', 'pick', 'wash', 'shuffleDone', 'invite', 'inviteReply'].includes(msg.type)) return err(timeoutMsg(u));
 
   switch (msg.type) {
     case 'profile': {
@@ -613,7 +624,50 @@ function handle(ws, req, msg) {
       g.sit(u, 0);
       break;
     }
-    case 'sit': { const g = game(); if (!g) return err('Table not found'); try { g.sit(u, Number(msg.seat)); } catch (e) { err(e.message); } break; }
+    case 'sit': {
+      const g = game(); if (!g) return err('Table not found');
+      let seat = Number(msg.seat);
+      if (seat === -1) seat = g.seats.findIndex((x) => !x);
+      try { g.sit(u, seat); } catch (e) { err(e.message); }
+      break;
+    }
+    case 'invite': {
+      if (!u.accountId) return err('Sign up to invite friends');
+      const meRow = q.get('SELECT * FROM users WHERE id = ?', u.accountId);
+      const to = q.get('SELECT * FROM users WHERE username = ?', String(msg.username || ''));
+      if (!to || friendState(u.accountId, to.id) !== 'friends' || !canConnect(meRow, to)) return err('You can only invite your friends');
+      const tu = users.get(`a:${to.id}`);
+      if (!tu?.sockets.size) return err(`${to.username} isn't online right now`);
+      if (tu.gameId) return err(`${to.username} is already at a table`);
+      if (timedOut(tu)) return err(`${to.username} can't play right now`);
+      const recent = [...invites.values()].find((i) => i.fromId === u.accountId && i.toId === to.id && i.expires > Date.now());
+      if (recent) return err(`You already invited ${to.username} — give them a moment`);
+      let g = u.gameId && games.get(u.gameId);
+      if (g && g.status !== 'waiting') return err('Finish your current game first');
+      if (!g) { // no table yet: make a private one for you, with the usual options
+        g = new Game({ mode: msg.mode, turnSeconds: 30, target: 6, rated: true, visibility: 'private', hostKey: u.key });
+        g.sit(u, 0);
+      }
+      if (!g.seats.some((x) => !x)) return err('Your table is full');
+      const id = shortId();
+      invites.set(id, { fromId: u.accountId, toId: to.id, gameId: g.id, expires: Date.now() + 90_000 });
+      notify(to.id, { type: 'invite', id, from: { name: u.name, avatar: publicAvatar(u) }, gameId: g.id, mode: g.mode, options: g.options });
+      send(ws, { type: 'info', message: `Invite sent to ${to.username}` });
+      break;
+    }
+    case 'inviteReply': {
+      const inv = invites.get(String(msg.id));
+      if (!inv || inv.toId !== u.accountId) return;
+      invites.delete(String(msg.id));
+      const from = q.get('SELECT username FROM users WHERE id = ?', inv.fromId)?.username;
+      if (!msg.accept) { notify(inv.fromId, { type: 'info', message: `${u.name} said no thanks this time` }); return; }
+      const g = games.get(inv.gameId);
+      if (!g || g.status !== 'waiting' || inv.expires < Date.now()) return err(`That invite from ${from} has expired`);
+      const seat = g.seats.findIndex((x) => !x);
+      if (seat < 0) return err('The table filled up — ask for another invite');
+      try { g.sit(u, seat); notify(inv.fromId, { type: 'info', message: `${u.name} joined your table 🎉` }); } catch (e) { err(e.message); }
+      break;
+    }
     case 'stand': { const g = game(); if (g) g.stand(u); send(ws, lobbyState()); break; }
     case 'addBots': { const g = game(); if (!g || g.hostKey !== u.key) return err('Only the host can do that'); if (g.status === 'waiting') { g.fillBots(); g.update(); } break; }
     case 'kick': {
@@ -786,6 +840,42 @@ function kickAccount(accountId) {
   else if (g) g.stand(u);
 }
 
+// ---------- friends ----------
+// Safety rule: adults and juniors can't friend or invite each other (admins excepted). Accounts waiting
+// for a parent's OK, or without a birth date, can't use friends yet.
+const pair = (x, y) => (x < y ? [x, y] : [y, x]);
+function friendRow(x, y) { const [a, b] = pair(x, y); return q.get('SELECT * FROM friends WHERE a = ? AND b = ?', a, b); }
+function canConnect(r1, r2) {
+  if (!r1 || !r2 || r1.id === r2.id || r1.banned || r2.banned) return false;
+  if (r1.role === 'admin' || r2.role === 'admin') return true;
+  const g1 = auth.ageGroup(r1); const g2 = auth.ageGroup(r2);
+  if (!['adult', 'junior'].includes(g1) || !['adult', 'junior'].includes(g2)) return false;
+  return g1 === g2;
+}
+function friendState(meId, otherId) {
+  const r = friendRow(meId, otherId);
+  if (!r) return null;
+  if (r.status === 'accepted') return 'friends';
+  return r.requested_by === meId ? 'sent' : 'received';
+}
+function whatDoing(u) {
+  if (!u?.sockets.size) return { online: false };
+  const g = u.gameId && games.get(u.gameId);
+  if (!g) return { online: true, doing: 'in the lobby' };
+  return { online: true, doing: g.status === 'waiting' ? 'at a table, waiting to start' : `playing ${g.mode === 'partner' ? 'Partners' : 'Cut Throat'}`, gameId: g.visibility === 'private' ? null : g.id, status: g.status };
+}
+const notify = (accountId, msg) => sendUser(`a:${accountId}`, msg);
+const invites = new Map(); // id -> { fromId, toId, gameId, expires }
+
+// After badges change, update the player live (their seat at a table and anyone watching).
+function refreshBadges(userId) {
+  const u = users.get(`a:${userId}`);
+  if (!u) return;
+  u.badges = badgesOf(userId);
+  const g = u.gameId && games.get(u.gameId);
+  if (g) { const s = g.seats[g.seatOf(u.key)]; if (s) s.badges = u.badges; g.broadcast(); }
+}
+
 // Delete an account: remove the user (ratings, sessions, tournament entries cascade) and
 // replace their name in saved games and chat with "deleted player", so nothing identifies them.
 function deleteAccount(id) {
@@ -906,11 +996,95 @@ async function api(req, res, urlPath, url) {
       return json(res, 200, { ok: true }, { 'Set-Cookie': auth.sessionCookie('', secure) });
     }
   }
+  // ---- players & friends ----
+  if (urlPath === '/api/players/search') {
+    if (!me) return json(res, 401, { error: 'Sign in to find friends' });
+    const term = String(url.searchParams.get('q') || '').trim().slice(0, 20);
+    if (term.length < 2) return json(res, 200, []);
+    const rows = q.all(`SELECT * FROM users WHERE username LIKE ? AND id != ? AND banned = 0 ORDER BY (username LIKE ?) DESC, username COLLATE NOCASE LIMIT 60`,
+      `%${term}%`, me.id, `${term}%`).filter((r) => canConnect(me, r)).slice(0, 20);
+    const bmap = badgesFor(rows.map((r) => r.id));
+    return json(res, 200, rows.map((r) => ({
+      username: r.username, avatar: accountAvatar(r), badges: bmap.get(r.id), supporter: isSupporter(r),
+      rating: Math.round(getRating(r.id, 'cutthroat').rating), online: online(`a:${r.id}`), friend: friendState(me.id, r.id),
+    })));
+  }
+  if (urlPath === '/api/friends' && M === 'GET') {
+    if (!me) return json(res, 401, { error: 'Sign in first' });
+    const rows = q.all('SELECT * FROM friends WHERE a = ? OR b = ?', me.id, me.id);
+    const ids = rows.map((r) => (r.a === me.id ? r.b : r.a));
+    const people = new Map(ids.length ? q.all(`SELECT * FROM users WHERE id IN (${ids.map(() => '?').join(',')})`, ...ids).map((r) => [r.id, r]) : []);
+    const bmap = badgesFor(ids);
+    const card = (id) => { const r = people.get(id); return r && { username: r.username, avatar: accountAvatar(r), badges: bmap.get(id), ...whatDoing(users.get(`a:${id}`)) }; };
+    const out = { friends: [], incoming: [], outgoing: [] };
+    for (const r of rows) {
+      const other = r.a === me.id ? r.b : r.a;
+      const c = card(other); if (!c) continue;
+      if (r.status === 'accepted') out.friends.push(c);
+      else (r.requested_by === me.id ? out.outgoing : out.incoming).push(c);
+    }
+    out.friends.sort((x, y) => Number(y.online) - Number(x.online) || x.username.localeCompare(y.username));
+    return json(res, 200, out);
+  }
+  if ((m = urlPath.match(/^\/api\/friends\/(request|accept|decline|remove)$/)) && M === 'POST') {
+    if (!me) return json(res, 401, { error: 'Sign in first' });
+    const b = await readBody(req);
+    const other = q.get('SELECT * FROM users WHERE username = ?', String(b.username || '').trim());
+    if (!other || other.id === me.id) return json(res, 404, { error: 'No such player' });
+    const [a, z] = pair(me.id, other.id);
+    const st = friendState(me.id, other.id);
+    if (m[1] === 'request') {
+      if (!canConnect(me, other)) return json(res, 403, { error: 'You can’t add this player as a friend' });
+      if (st === 'friends') return json(res, 200, { ok: true, state: 'friends' });
+      if (st === 'received') { // they already asked you: that's a yes
+        q.run("UPDATE friends SET status = 'accepted' WHERE a = ? AND b = ?", a, z);
+        notify(other.id, { type: 'friends', event: 'accepted', name: me.username });
+        return json(res, 200, { ok: true, state: 'friends' });
+      }
+      if (st === 'sent') return json(res, 200, { ok: true, state: 'sent' });
+      if (q.get("SELECT COUNT(*) AS n FROM friends WHERE requested_by = ? AND status = 'pending'", me.id).n >= 50) return json(res, 429, { error: 'You have lots of requests waiting — wait for some answers first' });
+      q.run("INSERT INTO friends (a, b, status, requested_by, created) VALUES (?, ?, 'pending', ?, ?)", a, z, me.id, Date.now());
+      notify(other.id, { type: 'friends', event: 'request', name: me.username });
+      return json(res, 200, { ok: true, state: 'sent' });
+    }
+    if (m[1] === 'accept') {
+      if (st !== 'received') return json(res, 400, { error: 'No request to accept' });
+      q.run("UPDATE friends SET status = 'accepted' WHERE a = ? AND b = ?", a, z);
+      notify(other.id, { type: 'friends', event: 'accepted', name: me.username });
+      return json(res, 200, { ok: true, state: 'friends' });
+    }
+    q.run('DELETE FROM friends WHERE a = ? AND b = ?', a, z); // decline, cancel or remove
+    notify(other.id, { type: 'friends', event: 'changed' });
+    return json(res, 200, { ok: true, state: null });
+  }
+  // ---- watch: live games (with their boards) and tournaments ----
+  if (urlPath === '/api/live') {
+    const list = [...games.values()].filter((g) => g.status === 'playing' && g.visibility !== 'private');
+    const ids = list.flatMap((g) => g.seats.map((x) => x?.accountId).filter(Boolean));
+    const bmap = badgesFor([...new Set(ids)]);
+    const live = list.map((g) => {
+      const h = g.match.hand;
+      return {
+        id: g.id, mode: g.mode, rated: g.options.rated, tournamentId: g.tournamentId, handNo: g.match.handNo,
+        scores: g.match.scores, teams: g.match.teams, target: g.options.target,
+        phase: g.deal ? g.deal.phase : h?.over ? 'between hands' : 'playing', turn: h && !h.over && !g.deal ? h.turn : null,
+        line: g.deal || !h ? [] : h.line.map((x) => ({ tile: x.tile, double: x.double })),
+        counts: h && !g.deal ? h.hands.map((x) => x.length) : [7, 7, 7, 7],
+        players: g.seats.map((x) => { const pub = g.publicSeat(x); return { name: pub.name, avatar: pub.avatar, bot: pub.bot, guest: pub.guest, rating: pub.rating, supporter: pub.supporter, badges: x.accountId ? bmap.get(x.accountId) : [] }; }),
+        watchers: g.spectators.size,
+      };
+    });
+    const tours = q.all(`SELECT * FROM tournaments WHERE status = 'running' OR (status = 'scheduled' AND starts < ?) ORDER BY status DESC, starts LIMIT 12`, Date.now() + 14 * 864e5)
+      .map((t) => ({ ...t, players: q.get('SELECT COUNT(*) AS n FROM tournament_players WHERE tournament_id = ? AND active = 1', t.id).n,
+        top: q.all('SELECT u.username, p.points FROM tournament_players p JOIN users u ON u.id = p.user_id WHERE p.tournament_id = ? ORDER BY p.points DESC, p.wins DESC LIMIT 3', t.id) }));
+    return json(res, 200, { games: live, tournaments: tours, now: Date.now() });
+  }
   if (urlPath === '/api/leaderboard') {
     const mode = modeOf(url.searchParams.get('mode'));
     const rows = q.all(`SELECT u.username, u.id, r.rating, r.games, r.wins, u.avatar_emoji, u.avatar_ver, u.supporter_until FROM ratings r JOIN users u ON u.id = r.user_id
       WHERE r.mode = ? AND r.games > 0 AND u.banned = 0 ORDER BY r.rating DESC LIMIT 50`, mode);
-    return json(res, 200, rows.map((r) => ({ username: r.username, rating: Math.round(r.rating), games: r.games, wins: r.wins, avatar: accountAvatar(r), supporter: isSupporter(r) })));
+    const bmap = badgesFor(rows.map((r) => r.id));
+    return json(res, 200, rows.map((r) => ({ username: r.username, rating: Math.round(r.rating), games: r.games, wins: r.wins, avatar: accountAvatar(r), supporter: isSupporter(r), badges: bmap.get(r.id) })));
   }
   if ((m = urlPath.match(/^\/api\/users\/([\w-]+)$/))) {
     const u = q.get('SELECT * FROM users WHERE username = ?', m[1]);
@@ -927,7 +1101,7 @@ async function api(req, res, urlPath, url) {
         };
       });
     const totals = q.get('SELECT COUNT(*) AS games, COALESCE(SUM(won),0) AS wins FROM game_players WHERE user_id = ?', u.id);
-    return json(res, 200, { username: u.username, created: u.created, role: u.role, banned: !!u.banned, avatar: accountAvatar(u), ratings, recent, totals, online: online(`a:${u.id}`), supporter: isSupporter(u) });
+    return json(res, 200, { username: u.username, created: u.created, role: u.role, banned: !!u.banned, avatar: accountAvatar(u), ratings, recent, totals, online: online(`a:${u.id}`), supporter: isSupporter(u), badges: badgesOf(u.id) });
   }
   if ((m = urlPath.match(/^\/api\/games\/([\w-]+)$/))) {
     const g = q.get('SELECT * FROM games WHERE id = ?', m[1]);
@@ -1057,7 +1231,7 @@ async function api(req, res, urlPath, url) {
           status: u.status, approvedAt: u.approved_at, banned: !!u.banned, banReason: u.ban_reason || '', muted: !!u.muted,
           timeoutUntil: u.timeout_until > Date.now() ? u.timeout_until : 0, timeoutReason: u.timeout_reason || '',
           supporterUntil: u.supporter_until > Date.now() ? u.supporter_until : 0, lastLogin: u.last_login, lastSeen: u.last_seen,
-          online: online(`a:${id}`), currentGame: g ? { id: g.id, status: g.status } : null, avatar: accountAvatar(u),
+          online: online(`a:${id}`), currentGame: g ? { id: g.id, status: g.status } : null, avatar: accountAvatar(u), badges: badgesOf(id),
         },
         ratings: Object.fromEntries(MODES.map((mode) => { const r = getRating(id, mode); return [mode, { rating: Math.round(r.rating), games: r.games, wins: r.wins }]; })),
         games: gamesList, activity, reports,
@@ -1072,13 +1246,61 @@ async function api(req, res, urlPath, url) {
         ORDER BY a.ts DESC LIMIT 300`, type, `${type}%`, who, `%${who}%`, `%${who}%`);
       return json(res, 200, rows);
     }
+    if (urlPath === '/api/admin/members' || urlPath === '/api/admin/members.csv') {
+      const now = Date.now();
+      const rows = q.all(`SELECT u.id, u.username, u.role, u.created, u.last_seen, u.banned, u.muted, u.timeout_until, u.supporter_until,
+          u.birth_year, u.birth_month, u.status, (SELECT COUNT(*) FROM game_players gp WHERE gp.user_id = u.id) AS games
+        FROM users u ORDER BY u.created DESC`);
+      const bmap = badgesFor(rows.map((r) => r.id));
+      const members = rows.map(({ birth_year, birth_month, ...r }) => ({
+        ...r, ageGroup: auth.ageGroup({ birth_year, birth_month, status: r.status }), online: online(`a:${r.id}`),
+        supporter: r.supporter_until > now, timedOut: r.timeout_until > now, badges: bmap.get(r.id),
+      }));
+      if (urlPath.endsWith('.csv')) {
+        // no emails or birth dates in the export: it's a list of members, not their private details
+        const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+        const iso = (t) => (t ? new Date(t).toISOString().replace('T', ' ').slice(0, 16) : '');
+        const lines = [['Username', 'Joined (UTC)', 'Last seen (UTC)', 'Age group', 'Role', 'Status', 'Supporter until', 'Badges', 'Games'].map(esc).join(',')];
+        for (const m of members) {
+          const status = m.banned ? 'removed' : m.timedOut ? 'timeout' : m.muted ? 'muted' : 'ok';
+          lines.push([m.username, iso(m.created), iso(m.last_seen), m.ageGroup, m.role, status, m.supporter ? iso(m.supporter_until).slice(0, 10) : '',
+            m.badges.map((b) => b.name).join('; '), m.games].map(esc).join(','));
+        }
+        logActivity('admin_export', { actorId: me.id, detail: `downloaded the members list (${members.length})` });
+        res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="members-${new Date().toISOString().slice(0, 10)}.csv"` });
+        return res.end(`\uFEFF${lines.join('\r\n')}`);
+      }
+      return json(res, 200, { members, badges: q.all('SELECT * FROM badges ORDER BY id') });
+    }
+    if (urlPath === '/api/admin/badges' && M === 'POST') {
+      const b = await readBody(req);
+      const name = String(b.name || '').trim().slice(0, 30);
+      const emoji = String(b.emoji || '').trim().slice(0, 8);
+      const color = /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#3d3a36';
+      if (!name || !emoji) return json(res, 400, { error: 'A badge needs an emoji and a name' });
+      if (q.get('SELECT 1 FROM badges WHERE name = ? COLLATE NOCASE', name)) return json(res, 400, { error: 'There is already a badge with that name' });
+      q.run('INSERT INTO badges (emoji, name, color, created) VALUES (?,?,?,?)', emoji, name, color, Date.now());
+      logActivity('admin_badge_created', { actorId: me.id, detail: `${emoji} ${name}` });
+      return json(res, 200, { ok: true });
+    }
+    if ((m = urlPath.match(/^\/api\/admin\/badges\/(\d+)\/delete$/)) && M === 'POST') {
+      const bd = q.get('SELECT * FROM badges WHERE id = ?', Number(m[1]));
+      if (bd) {
+        const holders = q.all('SELECT user_id FROM user_badges WHERE badge_id = ?', bd.id).map((r) => r.user_id);
+        q.run('DELETE FROM badges WHERE id = ?', bd.id);
+        holders.forEach(refreshBadges);
+        logActivity('admin_badge_deleted', { actorId: me.id, detail: `${bd.emoji} ${bd.name} (was held by ${holders.length})` });
+      }
+      return json(res, 200, { ok: true });
+    }
     if (urlPath === '/api/admin/pending') {
       return json(res, 200, q.all("SELECT id, username, created, birth_year, birth_month, email FROM users WHERE status = 'pending' AND banned = 0 ORDER BY created")
         .map((r) => ({ id: r.id, username: r.username, created: r.created, age: auth.ageOf(r), hasEmail: !!r.email })));
     }
     if ((m = urlPath.match(/^\/api\/admin\/users\/(\d+)$/)) && M === 'POST') {
       const id = Number(m[1]);
-      const { action, days, minutes, reason } = await readBody(req);
+      const b2 = await readBody(req);
+      const { action, days, minutes, reason } = b2;
       const target = q.get('SELECT username FROM users WHERE id = ?', id);
       if (!target) return json(res, 404, { error: 'No such player' });
       const why = String(reason || '').trim().slice(0, 140);
@@ -1109,6 +1331,15 @@ async function api(req, res, urlPath, url) {
         return json(res, 200, { ok: true });
       }
       if (id === me.id && ['ban', 'unadmin'].includes(action)) return json(res, 400, { error: "You can't do that to yourself" });
+      if (action === 'badge') {
+        const bd = q.get('SELECT * FROM badges WHERE id = ?', Number(b2.badgeId));
+        if (!bd) return json(res, 400, { error: 'No such badge' });
+        if (b2.on) q.run('INSERT OR IGNORE INTO user_badges (user_id, badge_id, given_at, given_by) VALUES (?,?,?,?)', id, bd.id, Date.now(), me.id);
+        else q.run('DELETE FROM user_badges WHERE user_id = ? AND badge_id = ?', id, bd.id);
+        logActivity(b2.on ? 'admin_badge_given' : 'admin_badge_removed', { userId: id, actorId: me.id, detail: `${bd.emoji} ${bd.name}` });
+        refreshBadges(id);
+        return json(res, 200, { ok: true });
+      }
       if (action === 'approve') {
         alog('parent consent confirmed');
         q.run("UPDATE users SET status = 'active', approved_at = ? WHERE id = ?", Date.now(), id);
@@ -1177,6 +1408,14 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const urlPath = decodeURIComponent(url.pathname);
   try {
+    // used by deploy/update.sh on the server itself: are games being played right now?
+    if (urlPath === '/api/internal/live') {
+      const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) && !req.headers['x-forwarded-for'];
+      if (!local) return json(res, 404, { error: 'Not found' });
+      const list = [...games.values()];
+      return json(res, 200, { playing: list.filter((g) => g.status === 'playing').length, waiting: list.filter((g) => g.status === 'waiting').length,
+        online: [...users.values()].filter((u) => u.sockets.size).length });
+    }
     if (urlPath.startsWith('/api/')) return await api(req, res, urlPath, url);
 
     let m;

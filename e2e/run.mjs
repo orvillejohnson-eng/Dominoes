@@ -314,6 +314,7 @@ const bobRow = (await http('/api/admin/users?q=bob', null, cookies.teacher)).dat
 r = await http(`/api/admin/users/${bobRow.id}`, { action: 'resetLink' }, cookies.teacher);
 const bobToken = new URL(r.data.link).searchParams.get('token');
 assert.equal((await http('/api/reset', { token: bobToken, password: 'bobnew11' })).status, 200);
+cookies.bob = (await http('/api/login', { username: 'bob', password: 'bobnew11' })).cookie; // a reset signs you out everywhere
 // change password while signed in
 r = await http('/api/account/password', { current: 'brandnew1', next: 'alice999' }, cookies.alice);
 assert.equal(r.status, 200);
@@ -357,6 +358,83 @@ r = await http('/api/admin/activity?type=admin_', null, cookies.teacher);
 assert.ok(r.data.some((a) => a.type === 'admin_timeout' && a.actor === 'teacher' && /bad language/.test(a.detail)));
 assert.ok(r.data.some((a) => a.type === 'admin_untimeout'));
 step('admin dashboard: online list, counts, player details with game + activity log, timeouts enforced and logged');
+
+// ---------- friends, invites, watch ----------
+r = await http('/api/players/search?q=bo', null, cookies.alice);
+assert.ok(r.data.some((p) => p.username === 'bob' && p.friend === null));
+r = await http('/api/players/search?q=kid', null, cookies.alice);
+assert.equal(r.data.length, 0, 'adults cannot find junior accounts');
+r = await http('/api/friends/request', { username: 'bob' }, cookies.alice);
+assert.equal(r.data.state, 'sent');
+assert.equal((await http('/api/friends', null, cookies.bob)).data.incoming[0].username, 'alice');
+r = await http('/api/friends/accept', { username: 'alice' }, cookies.bob);
+assert.equal(r.data.state, 'friends');
+r = await http('/api/friends', null, cookies.alice);
+assert.equal(r.data.friends[0].username, 'bob'); assert.equal(r.data.friends[0].online, true);
+// invite: alice has no table, so a private one is made and bob joins it from the pop-up
+P.bob.invites = []; P.bob.ws.on('message', (raw) => { const m = JSON.parse(raw); if (m.type === 'invite') P.bob.invites.push(m); });
+P.teacher.send({ type: 'invite', username: 'bob', mode: 'partner' });
+await until(() => P.teacher.errors.some((e) => /only invite your friends/.test(e)), 3000, 'non-friends cannot invite');
+for (const pl of [P.alice, P.bob]) if (pl.last && ['playing', 'waiting'].includes(pl.last.status) && pl.last.you >= 0) pl.send({ type: 'resign', gameId: pl.last.gameId });
+await sleep(400);
+P.alice.autoplay = false; P.bob.autoplay = false;
+P.alice.send({ type: 'invite', username: 'bob', mode: 'partner' });
+const inv = await until(() => P.bob.invites[0], 3000, 'invite delivered').catch((e) => { console.log('alice errors:', P.alice.errors.slice(-4), 'bob errors:', P.bob.errors.slice(-3)); throw e; });
+assert.equal(inv.from.name, 'alice'); assert.equal(inv.mode, 'partner');
+const tableState = await until(() => P.alice.last?.gameId === inv.gameId && P.alice.last.status === 'waiting' && P.alice.last, 3000, 'private table made');
+assert.equal(tableState.visibility, 'private');
+P.bob.send({ type: 'inviteReply', id: inv.id, accept: true });
+await until(() => P.bob.last?.gameId === inv.gameId && P.bob.last.you >= 0, 3000, 'bob seated from invite');
+// live view: start it with bots and check it appears with its board
+P.alice.send({ type: 'addBots', gameId: inv.gameId });
+await until(() => P.alice.last?.players?.every(Boolean), 3000, 'bots');
+P.alice.autoplay = true; P.bob.autoplay = true;
+P.alice.send({ type: 'startTable', gameId: inv.gameId });
+await until(() => P.alice.last?.gameId === inv.gameId && P.alice.last.status === 'playing', 3000, 'invite game started');
+r = await http('/api/live');
+assert.ok(!r.data.games.some((g) => g.id === inv.gameId), 'private games are not shown on Watch');
+assert.ok(Array.isArray(r.data.tournaments));
+P.alice.send({ type: 'resign', gameId: inv.gameId }); P.bob.send({ type: 'resign', gameId: inv.gameId });
+await sleep(300);
+P.alice.send({ type: 'playBots', mode: 'cutthroat' });
+const pub = await until(() => P.alice.last?.visibility === 'bots' && P.alice.last.status === 'playing' && P.alice.last, 3000, 'public bot game');
+r = await until(async () => { const x = await http('/api/live'); return x.data.games.find((g) => g.id === pub.gameId) && x; }, 3000, 'game on Watch');
+const lg = r.data.games.find((g) => g.id === pub.gameId);
+assert.equal(lg.players.length, 4); assert.ok(Array.isArray(lg.line));
+P.alice.send({ type: 'resign', gameId: pub.gameId });
+await sleep(300);
+r = await http('/api/friends/remove', { username: 'bob' }, cookies.alice);
+assert.equal((await http('/api/friends', null, cookies.bob)).data.friends.length, 0);
+step('friends: search (juniors hidden from adults), request/accept/remove, invites create a table and seat the friend; Watch lists public games with boards');
+
+// ---------- members page & badges ----------
+r = await http('/api/admin/members', null, cookies.bob);
+assert.equal(r.status, 403);
+r = await http('/api/admin/members', null, cookies.teacher);
+assert.ok(r.data.members.length >= 4 && r.data.badges.length >= 5, 'default badges seeded');
+const champ = r.data.badges.find((b) => b.name === 'Champion');
+r = await http('/api/admin/badges', { emoji: '🎲', name: 'Slam master', color: '#ff0000' }, cookies.teacher);
+assert.equal(r.status, 200);
+r = await http('/api/admin/badges', { emoji: '🎲', name: 'slam MASTER' }, cookies.teacher);
+assert.match(r.data.error, /already/);
+const slam = (await http('/api/admin/members', null, cookies.teacher)).data.badges.find((b) => b.name === 'Slam master');
+await http(`/api/admin/users/${aliceId2}`, { action: 'badge', badgeId: champ.id, on: true }, cookies.teacher);
+await http(`/api/admin/users/${aliceId2}`, { action: 'badge', badgeId: slam.id, on: true }, cookies.teacher);
+r = await http('/api/users/alice');
+assert.deepEqual(r.data.badges.map((b) => b.name), ['Champion', 'Slam master']);
+await http(`/api/admin/users/${aliceId2}`, { action: 'badge', badgeId: champ.id, on: false }, cookies.teacher);
+assert.deepEqual((await http('/api/users/alice')).data.badges.map((b) => b.name), ['Slam master']);
+await http(`/api/admin/badges/${slam.id}/delete`, {}, cookies.teacher);
+assert.deepEqual((await http('/api/users/alice')).data.badges, []);
+const csvRes = await fetch(`${BASE}/api/admin/members.csv`, { headers: { Cookie: cookies.teacher } });
+const csv = await csvRes.text();
+assert.match(csvRes.headers.get('content-type'), /text\/csv/);
+assert.match(csv, /"Username","Joined/); assert.match(csv, /"alice"/); assert.ok(!/@example\.com/.test(csv), 'no emails in export');
+r = await http('/api/internal/live');
+assert.equal(typeof r.data.playing, 'number', 'local status for update.sh');
+r = await http('/api/admin/activity?type=admin_badge', null, cookies.teacher);
+assert.ok(r.data.some((a) => a.type === 'admin_badge_given') && r.data.some((a) => a.type === 'admin_badge_removed'));
+step('members page: list, custom badges (create / give / remove / delete), CSV export without private details');
 
 // ---------- ban ----------
 const carolId = (await http('/api/admin/users?q=carol', null, cookies.teacher)).data[0].id;

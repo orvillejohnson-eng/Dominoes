@@ -44,7 +44,11 @@ function connect() {
     reconnectNow = false;
   };
 }
-const send = (msg) => ws?.readyState === 1 && ws.send(JSON.stringify(msg));
+let expectTableUntil = 0; // you just asked to sit somewhere: take you there when the table appears
+const send = (msg) => {
+  if (['createTable', 'sit', 'playBots', 'seek', 'inviteReply', 'invite', 'watch'].includes(msg.type)) expectTableUntil = Date.now() + 8000;
+  return ws?.readyState === 1 && ws.send(JSON.stringify(msg));
+};
 const reconnect = () => { reconnectNow = true; ws?.close(); };
 
 function onMessage(msg) {
@@ -63,14 +67,32 @@ function onMessage(msg) {
     case 'chat': if (msg.gameId === state?.gameId) appendChat(msg.msg); break;
     case 'shout': if (msg.gameId === state?.gameId) { bubble(msg.seat, msg.text); clickSound(); } break;
     case 'info': toast(msg.message, 'ok'); break;
+    case 'invite': showInvite(msg); break;
+    case 'friends':
+      if (msg.event === 'request') toast(`👋 ${msg.name} sent you a friend request`, 'ok');
+      if (msg.event === 'accepted') toast(`🤝 ${msg.name} is now your friend`, 'ok');
+      refreshFriendCount();
+      if (location.pathname === '/friends') pages.friends();
+      if (wait) renderInviteBox();
+      break;
     case 'error': toast(msg.message); break;
   }
 }
 
+const seenGameStatus = new Set(); // "gameId:status" — only a new table or a game starting pulls you to the table
 function onState(msg) {
   if (msg.you >= 0 && (msg.status === 'playing' || msg.status === 'waiting')) myGameId = msg.gameId;
   else if (msg.gameId === myGameId && msg.status === 'finished') myGameId = null;
-  if (location.pathname !== `/g/${msg.gameId}`) history.pushState(null, '', `/g/${msg.gameId}`);
+  const key = `${msg.gameId}:${msg.status}`;
+  const firstSight = !seenGameStatus.has(key);
+  seenGameStatus.add(key);
+  if (location.pathname !== `/g/${msg.gameId}`) {
+    const watchingIt = state?.gameId === msg.gameId || wait?.gameId === msg.gameId;
+    const goThere = msg.you >= 0 && firstSight && (msg.status === 'playing' || location.pathname === '/' || Date.now() < expectTableUntil);
+    if (!goThere && !watchingIt) { updateReturnPill(); return; } // keep browsing; the pill leads back
+    history.pushState(null, '', `/g/${msg.gameId}`);
+  }
+  updateReturnPill();
   pages.stop();
   if (msg.status === 'waiting') { wait = msg; state = null; show('waiting'); renderWaiting(); return; }
   wait = null;
@@ -94,6 +116,17 @@ function onState(msg) {
   renderTable(fresh, { reveal: revealing });
 }
 
+// "Back to your table" button while you browse other pages
+function updateReturnPill() {
+  let pill = $('#returnPill');
+  const away = myGameId && location.pathname !== `/g/${myGameId}`;
+  if (!away) { pill?.remove(); return; }
+  if (!pill) {
+    pill = el('a', 'returnpill', '↩ Back to your table'); pill.id = 'returnPill'; pill.dataset.nav = '';
+    document.body.append(pill);
+  }
+  pill.href = `/g/${myGameId}`;
+}
 function show(view) {
   for (const v of ['lobby', 'waiting', 'table', 'page']) $(`#${v}`).classList.toggle('hidden', v !== view);
   $$('.mainnav a').forEach((a) => a.classList.toggle('on', a.getAttribute('href') === location.pathname
@@ -110,11 +143,12 @@ function route() {
   pages.stop();
   closePrompt();
   if (!p.startsWith('/g/')) { state = null; wait = null; send({ type: 'leave' }); }
+  updateReturnPill();
   let m;
   if (p === '/' || p === '') { show('lobby'); if (lastLobby) renderLobby(lastLobby); return; }
   if ((m = p.match(/^\/g\/([\w-]+)/))) { send({ type: 'watch', gameId: m[1] }); return; }
   // old-style links: /<gameId>
-  const PAGES = ['/admin', '/support', '/leaderboard', '/tournaments', '/privacy'];
+  const PAGES = ['/admin', '/support', '/leaderboard', '/tournaments', '/privacy', '/watch', '/friends'];
   if ((m = p.match(/^\/([\w]{6,10})$/)) && !PAGES.includes(p)) { history.replaceState(null, '', `/g/${m[1]}`); send({ type: 'watch', gameId: m[1] }); return; }
   show('page');
   if ((m = p.match(/^\/@\/([\w-]+)/))) return pages.profile(m[1]);
@@ -123,6 +157,8 @@ function route() {
   if ((m = p.match(/^\/tournament\/([\w-]+)/))) return pages.tournament(m[1]);
   if (p === '/admin' || p.startsWith('/admin/')) return pages.admin(p.slice('/admin'.length));
   if (p === '/support') return pages.support();
+  if (p === '/watch') return pages.watch();
+  if (p === '/friends') return pages.friends();
   if (p === '/privacy') return pages.privacy(siteInfo);
   if (p === '/reset') return pages.resetPassword(new URLSearchParams(location.search).get('token'), async () => { await loadMe(); reconnect(); });
   pages.notFound();
@@ -142,6 +178,58 @@ async function loadMe() {
   if (me) myAvatar = me.avatar;
   renderUserBox(); renderProfile();
   if (me?.needsBirth) openBirth();
+  refreshFriendCount();
+}
+
+// ---------- friends: request count in the menu, invite pop-ups ----------
+async function refreshFriendCount() {
+  const c = $('#friendCount');
+  $('#navFriends').classList.toggle('hidden', !me);
+  if (!me) return c.classList.add('hidden');
+  try {
+    const f = await api('/api/friends');
+    c.textContent = String(f.incoming.length);
+    c.classList.toggle('hidden', !f.incoming.length);
+  } catch { /* offline */ }
+}
+function showInvite(inv) {
+  const card = el('div', 'invitecard');
+  card.append(avatarEl(inv.from.avatar));
+  const text = el('div');
+  text.append(el('b', '', `${inv.from.name} invites you to play`), el('div', 'muted small', `${MODE_INFO[inv.mode].name} · ${inv.options.turnSeconds ? `${inv.options.turnSeconds}s per move` : 'no clock'} · play to ${inv.options.target}`));
+  const yes = el('button', 'primary small', 'Join'); const no = el('button', 'ghost small', 'No thanks');
+  const done = () => { card.classList.add('gone'); setTimeout(() => card.remove(), 300); clearTimeout(t); };
+  yes.onclick = () => { unlockAudio(); send({ type: 'inviteReply', id: inv.id, accept: true }); done(); };
+  no.onclick = () => { send({ type: 'inviteReply', id: inv.id, accept: false }); done(); };
+  const row = el('div', 'row'); row.append(yes, no);
+  text.append(row);
+  card.append(text);
+  $('#invites').append(card);
+  knockSound();
+  const t = setTimeout(done, 85_000);
+}
+const invited = new Set();
+async function renderInviteBox() {
+  const box = $('#wInvite');
+  if (!wait || !me || wait.you < 0 || wait.players.every(Boolean)) return box.classList.add('hidden');
+  box.classList.remove('hidden');
+  let f;
+  try { f = await api('/api/friends'); } catch { return; }
+  box.replaceChildren(el('h3', '', '👋 Invite friends'));
+  const on = f.friends.filter((x) => x.online);
+  if (!f.friends.length) { box.append(el('p', 'muted small', 'Add friends on the Friends page, then invite them straight to your table.')); return; }
+  if (!on.length) { box.append(el('p', 'muted small', 'None of your friends are online right now. You can still share the invite link above.')); return; }
+  for (const fr of on) {
+    const row = el('div', 'friendrow');
+    row.append(avatarEl(fr.avatar, 'sm'), el('span', 'strong', fr.username), el('span', 'muted small', fr.doing));
+    const b = el('button', 'primary small', 'Invite');
+    b.disabled = !!fr.status;
+    const key = `${wait.gameId}:${fr.username}`;
+    if (invited.has(key)) { b.disabled = true; b.textContent = 'Invited ✓'; }
+    b.onclick = () => { send({ type: 'invite', username: fr.username, mode: wait.mode }); invited.add(key); b.disabled = true; b.textContent = 'Invited ✓'; };
+    row.append(b);
+    box.append(row);
+  }
 }
 const isAdultAccount = () => me?.ageGroup === 'adult';
 
@@ -405,6 +493,7 @@ function renderWaiting() {
     host.append(bots, start);
   } else if (seated) host.append(el('span', 'muted', 'Waiting for the host to start…'));
   $('#wLeave').textContent = seated ? 'Leave table' : '← Back to lobby';
+  renderInviteBox();
 }
 $('#wCopy').onclick = async () => {
   const inp = $('#wLink');
@@ -481,6 +570,7 @@ function plateEl(p, seat, turnSeat) {
   if (p.supporter) nm.append(el('span', 'star', '⭐'));
   if (!p.bot && !p.guest) nm.append(userLink(p.name)); else nm.append(p.name);
   if (seat === you) nm.append(' (you)');
+  for (const b of p.badges || []) { const sp = el('span', 'pbadge', b.emoji); sp.title = b.name; nm.append(sp); }
   if (p.rating) nm.append(el('span', 'rt', ` ${p.rating}`));
   who.append(nm);
   const meta = el('div', 'meta');
@@ -1108,5 +1198,5 @@ const slamSound = (v = 1) => { noise(0.18, 1200, 1.2 * v); thump(140, 38, 0.35, 
 
 document.addEventListener('pointerdown', unlockAudio, { once: true });
 renderProfile();
-pages.init({ send, navigate, getMe: () => me, openAuth, show, unlock: () => unlockAudio(), reload: async () => { await loadMe(); reconnect(); }, siteInfo: () => siteInfo });
+pages.init({ send, navigate, refreshFriendCount, getMe: () => me, openAuth, show, unlock: () => unlockAudio(), reload: async () => { await loadMe(); reconnect(); }, siteInfo: () => siteInfo });
 loadMe().then(connect);

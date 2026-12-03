@@ -35,6 +35,7 @@ export async function profile(name) {
     const h = el('h2', '', u.username);
     if (u.online) h.append(el('span', 'online-dot', ' ● online'));
     if (u.supporter) h.append(el('span', 'tag supporter', '⭐ Supporter'));
+    for (const b of u.badges || []) h.append(badgeChip(b));
     if (u.role === 'admin') h.append(el('span', 'tag', 'ADMIN'));
     if (u.banned) h.append(el('span', 'tag danger', 'BANNED'));
     info.append(h, el('div', 'muted', `Member since ${new Date(u.created).toLocaleDateString()} · ${u.totals.games} game${u.totals.games === 1 ? '' : 's'} · ${u.totals.wins} win${u.totals.wins === 1 ? '' : 's'} (${pct(u.totals.wins, u.totals.games)})`));
@@ -52,6 +53,11 @@ export async function profile(name) {
 
     const me = ctx.getMe();
     if (me && me.username.toLowerCase() === u.username.toLowerCase()) wrap.append(accountSettings(me));
+    else if (me && ['adult', 'junior'].includes(me.ageGroup)) {
+      const fb = el('button', 'primary small', '+ Add friend');
+      fb.onclick = async () => { try { const r = await api('/api/friends/request', { username: u.username }); fb.disabled = true; fb.textContent = r.state === 'friends' ? '✓ Friends' : 'Request sent ✓'; ctx.refreshFriendCount?.(); } catch (e) { toast(e.message); } };
+      info.append(fb);
+    }
 
     wrap.append(el('h3', 'mt', 'Recent games'));
     if (!u.recent.length) { wrap.append(el('p', 'muted', 'No games yet.')); return; }
@@ -164,6 +170,7 @@ export async function leaderboard(mode = 'cutthroat') {
       const tr = el('tr');
       const who = el('td', 'who'); who.append(avatarEl(r.avatar, 'sm'), userLink(r.username));
       if (r.supporter) who.append(el('span', 'star', '⭐'));
+      for (const b of r.badges || []) { const sp = el('span', 'star', b.emoji); sp.title = b.name; who.append(sp); }
       tr.append(el('td', 'rank', i < 3 ? ['🥇', '🥈', '🥉'][i] : String(i + 1)), who, el('td', 'strong', String(r.rating)), el('td', '', String(r.games)), el('td', '', pct(r.wins, r.games)));
       t.append(tr);
     });
@@ -445,7 +452,7 @@ export async function admin(sub = '') {
   if (ctx.getMe()?.role !== 'admin') { wrap.append(el('p', 'muted', 'Admins only.')); return; }
   const [section, id] = sub.split('/').filter(Boolean);
   const tabs = el('div', 'tabs wide admintabs');
-  for (const [key, label] of [['', 'Overview'], ['players', 'Players'], ['activity', 'Activity log'], ['moderation', 'Moderation'], ['sponsors', 'Sponsors']]) {
+  for (const [key, label] of [['', 'Overview'], ['players', 'Members'], ['activity', 'Activity log'], ['moderation', 'Moderation'], ['sponsors', 'Sponsors']]) {
     const a = link(`/admin${key ? `/${key}` : ''}`, label, `tabbtn${(section || '') === key ? ' on' : ''}`);
     tabs.append(a);
   }
@@ -505,34 +512,143 @@ async function adminOverview(body) {
 }
 
 async function adminPlayers(body) {
-  const bar = el('div', 'row');
-  const search = el('input'); search.placeholder = 'Search usernames…';
-  const sort = el('select'); [['new', 'Newest first'], ['seen', 'Last seen'], ['name', 'A–Z']].forEach(([v, l]) => sort.append(new Option(l, v)));
-  bar.append(search, sort);
-  const res = el('div');
-  body.append(bar, res);
-  async function find() {
-    const list = await api(`/api/admin/users?q=${encodeURIComponent(search.value)}&sort=${sort.value}`);
-    const t = el('table', 'list');
-    t.innerHTML = '<tr><th>Player</th><th>Joined</th><th>Last seen</th><th>Status</th></tr>';
-    for (const u of list) {
-      const tr = el('tr', 'click');
-      const who = el('td'); who.append(playerLink(u.id, u.username));
-      if (u.online) who.append(el('span', 'online-dot', ' ●'));
-      if (u.role === 'admin') who.append(el('span', 'tag', 'ADMIN'));
-      const tag = ageTag(u.ageGroup); if (tag) who.append(tag);
-      const st = [];
-      if (u.banned) st.push('⛔ removed'); if (u.timeout_until > Date.now()) st.push(`⏸ timeout until ${new Date(u.timeout_until).toLocaleString()}`);
-      if (u.muted) st.push('🔇 muted'); if (u.supporter_until > Date.now()) st.push('⭐ supporter');
-      tr.append(who, el('td', 'muted', new Date(u.created).toLocaleDateString()), el('td', 'muted', u.online ? 'online now' : fmtSince(u.last_seen)), el('td', '', st.join(' · ') || 'ok'));
-      tr.onclick = (e) => { if (!e.target.closest('a')) ctx.navigate(`/admin/players/${u.id}`); };
-      t.append(tr);
+  let data = await api('/api/admin/members');
+  const FILTERS = [
+    ['all', 'All', () => true], ['online', 'Online now', (m) => m.online],
+    ['new', 'New this month', (m) => Date.now() - m.created < 31 * 864e5],
+    ['juniors', 'Juniors', (m) => m.ageGroup === 'junior' || m.ageGroup === 'pending'],
+    ['pending', 'Waiting for parent', (m) => m.ageGroup === 'pending'],
+    ['supporters', '⭐ Supporters', (m) => m.supporter], ['badges', 'With badges', (m) => m.badges.length],
+    ['timeout', 'In timeout', (m) => m.timedOut], ['removed', 'Removed', (m) => m.banned],
+  ];
+  let filter = 'all'; let sortBy = 'new';
+
+  // --- badge manager ---
+  const bm = el('details', 'createbox');
+  bm.append(el('summary', '', '🏅 Manage badges'));
+  const bmBody = el('div');
+  bm.append(bmBody);
+  function drawBadgeManager() {
+    bmBody.replaceChildren();
+    const list = el('div', 'badgelist');
+    for (const b of data.badges) {
+      const chip = badgeChip(b);
+      const n = data.members.filter((m) => m.badges.some((x) => x.id === b.id)).length;
+      const del = el('button', 'ghost small danger', 'Delete');
+      del.onclick = async () => {
+        if (!del.dataset.armed) { del.dataset.armed = '1'; del.textContent = `Click again (${n} member${n === 1 ? '' : 's'} have it)`; return; }
+        await api(`/api/admin/badges/${b.id}/delete`, {}); await reload();
+      };
+      const row = el('div', 'badgerow'); row.append(chip, el('span', 'muted small', `${n} member${n === 1 ? '' : 's'}`), del);
+      list.append(row);
     }
-    res.replaceChildren(list.length ? t : el('p', 'muted', 'No players found.'));
+    const f = el('form', 'grid-form');
+    f.innerHTML = `<label>Emoji <input name="emoji" maxlength="8" placeholder="🏅" required></label>
+      <label>Badge name <input name="name" maxlength="30" placeholder="e.g. Tournament winner" required></label>
+      <label>Colour <input name="color" type="color" value="#6a4bc4"></label>
+      <button class="primary">Create badge</button>`;
+    f.onsubmit = async (e) => { e.preventDefault(); try { await api('/api/admin/badges', Object.fromEntries(new FormData(f))); await reload(); toast('Badge created ✓', 'ok'); } catch (err) { toast(err.message); } };
+    bmBody.append(list, el('p', 'muted small', 'Create badges for your community, then give them to members from the list below. The ⭐ supporter badge is separate and runs out on its own.'), f);
   }
-  let deb; search.oninput = () => { clearTimeout(deb); deb = setTimeout(find, 250); };
-  sort.onchange = find;
-  await find();
+
+  // --- toolbar ---
+  const bar = el('div', 'row membersbar');
+  const search = el('input'); search.placeholder = 'Search members…';
+  const sort = el('select');
+  [['new', 'Newest first'], ['old', 'Oldest first'], ['seen', 'Last seen'], ['name', 'A–Z'], ['games', 'Most games']].forEach(([v, l]) => sort.append(new Option(l, v)));
+  const csv = el('a', 'btn small', '⬇ Download CSV'); csv.href = '/api/admin/members.csv';
+  bar.append(search, sort, csv);
+  const chips = el('div', 'filterchips');
+  const count = el('p', 'muted small');
+  const table = el('div');
+  body.append(bm, bar, chips, count, table);
+
+  async function reload() { data = await api('/api/admin/members'); drawBadgeManager(); draw(); }
+  function drawChips() {
+    chips.replaceChildren();
+    for (const [key, label, fn] of FILTERS) {
+      const n = data.members.filter(fn).length;
+      const b = el('button', `chip${filter === key ? ' on' : ''}`, `${label} (${n})`);
+      b.onclick = () => { filter = key; draw(); };
+      chips.append(b);
+    }
+  }
+  function draw() {
+    drawChips();
+    const fn = FILTERS.find((f) => f[0] === filter)[2];
+    const q = search.value.trim().toLowerCase();
+    let rows = data.members.filter(fn).filter((m) => !q || m.username.toLowerCase().includes(q));
+    const cmp = { new: (a, b) => b.created - a.created, old: (a, b) => a.created - b.created, seen: (a, b) => (b.online - a.online) || ((b.last_seen || 0) - (a.last_seen || 0)),
+      name: (a, b) => a.username.localeCompare(b.username), games: (a, b) => b.games - a.games }[sortBy];
+    rows = rows.sort(cmp);
+    count.textContent = `${rows.length} of ${data.members.length} members`;
+    const t = el('table', 'list members');
+    t.innerHTML = '<tr><th>Member</th><th>Joined</th><th>Last seen</th><th>Games</th><th>Badges</th><th>Actions</th></tr>';
+    for (const m of rows) t.append(memberRow(m));
+    table.replaceChildren(rows.length ? t : el('p', 'muted', 'No members match.'));
+  }
+  function memberRow(m) {
+    const tr = el('tr');
+    const who = el('td', 'who2');
+    who.append(playerLink(m.id, m.username));
+    if (m.online) who.append(el('span', 'online-dot', ' ●'));
+    if (m.role === 'admin') who.append(el('span', 'tag', 'ADMIN'));
+    const tag = ageTag(m.ageGroup); if (tag) who.append(tag);
+    if (m.banned) who.append(el('span', 'tag danger', 'REMOVED'));
+    if (m.timedOut) who.append(el('span', 'tag age-pending', 'TIMEOUT'));
+    const joined = el('td', ''); joined.append(el('div', '', new Date(m.created).toLocaleDateString()), el('div', 'muted small', new Date(m.created).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })));
+    const seen = el('td', 'muted', m.online ? 'online now' : m.last_seen ? timeAgo(m.last_seen) : '—');
+
+    // badges: chips with ✕, plus "add" menu
+    const bcell = el('td', 'badgecell');
+    if (m.supporter) bcell.append(el('span', 'tag supporter', '⭐ Supporter'));
+    for (const b of m.badges) {
+      const c = badgeChip(b);
+      const x = el('button', 'chipx', '✕'); x.title = `Remove ${b.name}`;
+      x.onclick = async () => { if (await adminAct(m.id, 'badge', { badgeId: b.id, on: false })) { m.badges = m.badges.filter((y) => y.id !== b.id); draw(); } };
+      c.append(x); bcell.append(c);
+    }
+    const missing = data.badges.filter((b) => !m.badges.some((x) => x.id === b.id));
+    if (missing.length) {
+      const add = el('select', 'addbadge');
+      add.append(new Option('+ badge', ''));
+      missing.forEach((b) => add.append(new Option(`${b.emoji} ${b.name}`, b.id)));
+      add.onchange = async () => {
+        const bd = data.badges.find((b) => b.id === Number(add.value)); if (!bd) return;
+        if (await adminAct(m.id, 'badge', { badgeId: bd.id, on: true })) { m.badges = [...m.badges, bd].sort((a, b) => a.id - b.id); draw(); }
+      };
+      bcell.append(add);
+    }
+
+    // quick actions
+    const acts = el('td', 'btns');
+    const self = ctx.getMe()?.id === m.id;
+    const mk = (label, fn, cls = 'ghost small', title = '') => { const b = el('button', cls, label); if (title) b.title = title; b.onclick = fn; acts.append(b); return b; };
+    const armed = (label, fn, cls) => { const b = mk(label, async () => { if (!b.dataset.armed) { b.dataset.armed = '1'; b.textContent = 'Sure? Click again'; setTimeout(() => { b.dataset.armed = ''; b.textContent = label; }, 4000); return; } await fn(); }, cls); return b; };
+    mk(m.supporter ? '⭐ +1 mo' : '⭐ Give', async () => { if (await adminAct(m.id, 'supporter', { days: 31 })) await reload(); }, 'small supbtn', 'Supporter for one more month');
+    if (m.supporter) mk('⭐ ✕', async () => { if (await adminAct(m.id, 'supporter', { days: 0 })) await reload(); }, 'ghost small', 'Remove supporter badge');
+    if (m.ageGroup === 'pending') mk('✓ Approve', async () => { if (await adminAct(m.id, 'approve')) await reload(); }, 'primary small', 'Parent agreed');
+    if (!self) {
+      if (m.timedOut) mk('▶ End timeout', async () => { if (await adminAct(m.id, 'untimeout')) await reload(); });
+      else mk('⏸ 1 day', async () => { if (await adminAct(m.id, 'timeout', { minutes: 1440 })) await reload(); }, 'small timeoutbtn', 'Timeout for 1 day (open the member for other lengths and a reason)');
+      if (m.banned) mk('✅ Unban', async () => { if (await adminAct(m.id, 'unban')) await reload(); });
+      else armed('⛔ Remove', async () => { if (await adminAct(m.id, 'ban')) await reload(); }, 'small dangerbtn');
+      if (m.role !== 'admin') armed('🗑', async () => { if (await adminAct(m.id, 'delete')) await reload(); }, 'ghost small danger');
+    }
+    mk('Open ▸', () => ctx.navigate(`/admin/players/${m.id}`));
+    tr.append(who, joined, seen, el('td', '', String(m.games)), bcell, acts);
+    return tr;
+  }
+  let deb; search.oninput = () => { clearTimeout(deb); deb = setTimeout(draw, 150); };
+  sort.onchange = () => { sortBy = sort.value; draw(); };
+  drawBadgeManager();
+  draw();
+}
+
+function badgeChip(b) {
+  const c = el('span', 'badgechip', `${b.emoji} ${b.name}`);
+  c.style.background = b.color || '#3d3a36';
+  return c;
 }
 
 function activityTable(rows, showWho = true) {
@@ -574,7 +690,7 @@ async function adminPlayer(body, id) {
   const u = d.user;
   const reload = () => adminPlayer(body, id);
   body.replaceChildren();
-  body.append(link('/admin/players', '← All players', 'small'));
+  body.append(link('/admin/players', '← All members', 'small'));
   const head = el('div', 'phead');
   head.append(avatarEl(u.avatar, 'xl'));
   const info = el('div');
@@ -603,6 +719,21 @@ async function adminPlayer(body, id) {
   info.append(facts);
   head.append(info);
   body.append(head);
+  // badges
+  const { badges: allBadges } = await api('/api/admin/members');
+  const bbox = el('div', 'actionbox');
+  bbox.append(el('h3', '', 'Badges'));
+  const brow = el('div', 'row');
+  for (const bd of allBadges) {
+    const has = u.badges.some((x) => x.id === bd.id);
+    const b = el('button', `badgetoggle${has ? ' on' : ''}`, `${has ? '✓ ' : ''}${bd.emoji} ${bd.name}`);
+    if (has) b.style.background = bd.color;
+    b.title = has ? 'Click to remove' : 'Click to give';
+    b.onclick = async () => { if (await adminAct(id, 'badge', { badgeId: bd.id, on: !has })) reload(); };
+    brow.append(b);
+  }
+  bbox.append(brow, el('p', 'muted small', 'Click a badge to give it or take it away. Create new badges on the Members tab.'));
+  body.append(bbox);
 
   // ---- actions ----
   const self = ctx.getMe()?.id === u.id;
@@ -739,6 +870,164 @@ async function adminSponsors(body) {
     slist.replaceChildren(t);
   }
   await loadSponsors();
+}
+
+// ---------------- watch: live games and tournaments ----------------
+export async function watch() {
+  const wrap = frame('📺 Watch');
+  const body = el('div'); wrap.append(body);
+  async function draw() {
+    const d = await api('/api/live');
+    body.replaceChildren();
+    // tournaments first
+    if (d.tournaments.length) {
+      body.append(el('h3', '', '🏆 Tournaments'));
+      const grid = el('div', 'tgrid');
+      for (const t of d.tournaments) {
+        const c = el('a', `tcard${t.status === 'running' ? ' live' : ''}`); c.href = `/tournament/${t.id}`; c.dataset.nav = '';
+        const head = el('div', 'tchead'); head.append(el('b', '', t.name));
+        head.append(t.status === 'running' ? el('span', 'live-tag', 'LIVE') : el('span', 'muted small', `starts ${fmtDate(t.starts)}`));
+        c.append(head, el('div', 'muted small', `${MODE_INFO[t.mode].name} · ${t.minutes} min · ${t.players} player${t.players === 1 ? '' : 's'}${t.supporters_only ? ' · ⭐ supporters' : ''}${t.prize ? ` · 🎁 ${t.prize}` : ''}`));
+        if (t.status === 'running') {
+          const left = Math.max(0, t.starts + t.minutes * 60_000 - d.now);
+          c.append(el('div', 'small', `⏱ ${Math.floor(left / 60_000)}:${String(Math.floor((left % 60_000) / 1000)).padStart(2, '0')} left`));
+          if (t.top.length) c.append(el('div', 'small', t.top.map((p, i) => `${['🥇', '🥈', '🥉'][i]} ${p.username} ${p.points}`).join('   ')));
+        }
+        grid.append(c);
+      }
+      body.append(grid);
+    }
+    body.append(el('h3', 'mt', `🎲 Live games (${d.games.length})`));
+    if (!d.games.length) { body.append(el('p', 'muted', 'No public games right now. Start one from the lobby!')); return; }
+    const grid = el('div', 'livegrid');
+    for (const g of d.games) grid.append(liveCard(g));
+    body.append(grid);
+  }
+  function liveCard(g) {
+    const c = el('a', 'livecard'); c.href = `/g/${g.id}`; c.dataset.nav = '';
+    const head = el('div', 'lchead');
+    head.append(el('span', 'mode-tag', MODE_INFO[g.mode].name));
+    if (g.rated) head.append(el('span', 'rated-tag', 'rated'));
+    if (g.tournamentId) head.append(el('span', 'small', '🏆'));
+    const handNo = g.handNo + (g.phase === 'shuffle' || g.phase === 'draw' ? 1 : 0);
+    head.append(el('span', 'muted small', `hand ${handNo} · to ${g.target}${g.watchers ? ` · 👁 ${g.watchers}` : ''}`));
+    const table = el('div', 'minitable');
+    const pos = ['bottom', 'right', 'top', 'left'];
+    const teamOf = (s) => g.teams.findIndex((t) => t.includes(s));
+    g.players.forEach((p, s) => {
+      const box = el('div', `mseat ${pos[s]}${g.turn === s ? ' turn' : ''}${g.mode === 'partner' ? ` team-${teamOf(s)}` : ''}`);
+      box.append(avatarEl(p.avatar, 'sm'));
+      const nm = el('span', 'mname', p.name);
+      for (const b of p.badges || []) nm.append(b.emoji);
+      box.append(nm, el('span', 'mscore', String(g.scores[teamOf(s)])));
+      table.append(box);
+    });
+    const center = el('div', 'mcenter');
+    if (g.phase === 'shuffle' || g.phase === 'draw') center.append(el('span', 'muted small', g.phase === 'shuffle' ? '🔀 shuffling…' : '🫳 drawing tiles…'));
+    else if (!g.line.length) center.append(el('span', 'muted small', 'waiting for the pose…'));
+    else { const line = el('div', 'line mline'); g.line.forEach((x) => line.append(tileEl(x.tile, x.double))); center.append(line); }
+    table.append(center);
+    c.append(head, table, el('div', 'watchbtn', 'Watch ▸'));
+    return c;
+  }
+  await draw();
+  timer = setInterval(() => draw().catch(() => {}), 3000);
+}
+
+// ---------------- friends ----------------
+export async function friends() {
+  const wrap = frame('Friends');
+  const me = ctx.getMe();
+  if (!me) {
+    wrap.append(el('p', 'muted', 'Sign up or log in to add friends and invite them to games.'));
+    const b = el('button', 'primary', 'Sign up'); b.onclick = () => ctx.openAuth('signup'); wrap.append(b);
+    return;
+  }
+  if (!['adult', 'junior'].includes(me.ageGroup)) {
+    wrap.append(el('p', 'pendingnote', me.ageGroup === 'pending' ? 'Friends switch on once a parent has OK’d your account.' : 'Please add your birth month and year first.'));
+    return;
+  }
+  const act = async (what, username) => { try { await api(`/api/friends/${what}`, { username }); ctx.refreshFriendCount?.(); friends(); } catch (e) { toast(e.message); } };
+
+  // search
+  const sbox = el('div', 'friendsearch');
+  const inp = el('input'); inp.placeholder = '🔍 Search players by username…';
+  const results = el('div');
+  sbox.append(inp, results);
+  wrap.append(sbox);
+  let deb;
+  inp.oninput = () => {
+    clearTimeout(deb);
+    deb = setTimeout(async () => {
+      if (inp.value.trim().length < 2) { results.replaceChildren(); return; }
+      const list = await api(`/api/players/search?q=${encodeURIComponent(inp.value.trim())}`);
+      results.replaceChildren();
+      if (!list.length) { results.append(el('p', 'muted small', 'Nobody found.')); return; }
+      for (const p of list) {
+        const row = el('div', 'friendrow');
+        row.append(avatarEl(p.avatar, 'sm'), userLink(p.username));
+        if (p.supporter) row.append(el('span', 'star', '⭐'));
+        for (const b of p.badges || []) { const sp = el('span', 'star', b.emoji); sp.title = b.name; row.append(sp); }
+        row.append(el('span', 'muted small', `${p.rating}${p.online ? ' · ● online' : ''}`));
+        const label = { friends: '✓ Friends', sent: 'Request sent', received: 'Accept request' }[p.friend] || '+ Add friend';
+        const b = el('button', p.friend ? 'ghost small' : 'primary small', label);
+        b.disabled = p.friend === 'friends' || p.friend === 'sent';
+        b.onclick = () => act(p.friend === 'received' ? 'accept' : 'request', p.username);
+        row.append(b);
+        results.append(row);
+      }
+    }, 250);
+  };
+  if (me.ageGroup === 'junior') wrap.append(el('p', 'muted small', 'Junior accounts can add other junior players as friends.'));
+
+  let f;
+  try { f = await api('/api/friends'); } catch (e) { errorBox(wrap, e); return; }
+  if (f.incoming.length) {
+    wrap.append(el('h3', 'mt', `👋 Friend requests (${f.incoming.length})`));
+    for (const p of f.incoming) {
+      const row = el('div', 'friendrow');
+      row.append(avatarEl(p.avatar, 'sm'), userLink(p.username));
+      const y = el('button', 'primary small', 'Accept'); y.onclick = () => act('accept', p.username);
+      const n = el('button', 'ghost small', 'Decline'); n.onclick = () => act('decline', p.username);
+      row.append(y, n);
+      wrap.append(row);
+    }
+  }
+  wrap.append(el('h3', 'mt', `Your friends (${f.friends.length})`));
+  if (!f.friends.length) wrap.append(el('p', 'muted', 'No friends yet — search above to add some.'));
+  for (const p of f.friends) {
+    const row = el('div', `friendrow${p.online ? ' on' : ''}`);
+    row.append(avatarEl(p.avatar, 'sm'), userLink(p.username));
+    for (const b of p.badges || []) { const sp = el('span', 'star', b.emoji); sp.title = b.name; row.append(sp); }
+    row.append(el('span', p.online ? 'online-dot small' : 'muted small', p.online ? `● ${p.doing}` : 'offline'));
+    if (p.online && !p.status) {
+      for (const mode of ['cutthroat', 'partner']) {
+        const b = el('button', 'primary small', `Invite · ${MODE_INFO[mode].name}`);
+        b.onclick = () => { ctx.send({ type: 'invite', username: p.username, mode }); b.disabled = true; b.textContent = 'Invited ✓'; };
+        row.append(b);
+      }
+    }
+    if (p.gameId && p.status === 'playing') row.append(link(`/g/${p.gameId}`, '👁 Watch'));
+    const rm = el('button', 'ghost small', 'Remove');
+    rm.onclick = () => { if (rm.dataset.armed) act('remove', p.username); else { rm.dataset.armed = '1'; rm.textContent = 'Click again'; } };
+    row.append(rm);
+    wrap.append(row);
+  }
+  if (f.outgoing.length) {
+    wrap.append(el('h3', 'mt', 'Requests you sent'));
+    for (const p of f.outgoing) {
+      const row = el('div', 'friendrow');
+      row.append(avatarEl(p.avatar, 'sm'), userLink(p.username), el('span', 'muted small', 'waiting…'));
+      const c = el('button', 'ghost small', 'Cancel'); c.onclick = () => act('remove', p.username);
+      row.append(c);
+      wrap.append(row);
+    }
+  }
+  wrap.append(el('p', 'muted small mt', 'Inviting a friend opens a private table for you (or uses the table you’re at). They get a pop-up to join.'));
+  timer = setInterval(async () => {
+    // keep online status fresh without disturbing the search box
+    try { const g = await api('/api/friends'); if (JSON.stringify(g) !== JSON.stringify(f)) friends(); } catch { /* ignore */ }
+  }, 10_000);
 }
 
 // ---------------- support ----------------
